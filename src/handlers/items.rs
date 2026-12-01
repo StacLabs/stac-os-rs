@@ -1203,6 +1203,14 @@ async fn create_items_batch(
                 ),
                 "validation_errors": validation_grouped,
                 "conflict_errors": conflict_errors,
+                // Admission + database member errors — otherwise an
+                // all-skipped batch (e.g. every member's `collection`
+                // mismatches the path) reports only a bare
+                // `skipped_total` with no explanation.
+                "errors": member_errors
+                    .iter()
+                    .map(|(id, msg)| json!({"id": id, "msg": msg}))
+                    .collect::<Vec<_>>(),
             }),
         ));
     }
