@@ -20,9 +20,12 @@ reset: ## Stop, wipe OpenSearch data, restart clean
 # Tests run against isolated it-* indices; the trailing curl sweeps them
 # (runs even when the suite fails — status is preserved via $$status).
 test: opensearch ## Unit + integration tests (starts OpenSearch first)
-	@OPENSEARCH_URL=$(OPENSEARCH_URL) cargo test; status=$$?; \
+	@OPENSEARCH_URL=$(OPENSEARCH_URL) cargo test --features exporter; status=$$?; \
 	curl -sf -XDELETE '$(OPENSEARCH_URL)/it-*' > /dev/null 2>&1 || true; \
 	exit $$status
+
+test-exporter: ## Exporter bin unit tests (feature-gated, no OpenSearch needed)
+	cargo test --features exporter --bin stac-os-exporter
 
 test-integration: opensearch ## Integration tests only
 	@OPENSEARCH_URL=$(OPENSEARCH_URL) cargo test --test integration --test catalogs --test collections --test validation; status=$$?; \
@@ -110,10 +113,12 @@ validate: ## Run stac-api-validator (core, item-search, features, browseable)
 		--collection landsat-c2-l2 \
 		--geometry '{"type":"Polygon","coordinates":[[[-123,36],[-119,36],[-119,39],[-123,39],[-123,36]]]}'
 
-check: ## cargo fmt check + clippy + test-compile
+check: ## cargo fmt check + clippy + test-compile (both feature sets)
 	cargo fmt --check
 	cargo clippy --all-targets -- -D warnings
+	cargo clippy --all-targets --features exporter -- -D warnings
 	cargo test --no-run
+	cargo test --no-run --features exporter
 
 fmt: ## Auto-format
 	cargo fmt

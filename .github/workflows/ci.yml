@@ -45,8 +45,16 @@ jobs:
       - name: Clippy
         run: cargo clippy --all-targets -- -D warnings
 
+      # `stac-os-exporter` is gated on `required-features` — default
+      # targets never compile it, so lint/test it explicitly.
+      - name: Clippy (exporter)
+        run: cargo clippy --all-targets --features exporter -- -D warnings
+
       - name: Tests (unit + integration, real OpenSearch)
         run: cargo test
+
+      - name: Tests (exporter)
+        run: cargo test --features exporter
 
       # it-* test indices are per-run isolated; sweep them afterwards
       # (matches `make test` behavior)

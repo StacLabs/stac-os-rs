@@ -141,6 +141,13 @@ async fn main() {
                 set
             })
             .unwrap_or_else(stac_os_rs::handlers::all_item_formats),
+        // `EXPORTER_URL` — public base of the `stac-os-exporter`
+        // sidecar; `?f=parquet` 303s to `{EXPORTER_URL}/export`.
+        // Unset = materialized formats disabled.
+        exporter_url: std::env::var("EXPORTER_URL")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty()),
         free_text_fields: std::env::var("FREE_TEXT_FIELDS")
             .ok()
             .map(|v| {

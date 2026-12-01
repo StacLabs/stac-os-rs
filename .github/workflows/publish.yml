@@ -36,24 +36,30 @@ jobs:
 
       # aws-lc-rs (rustls) compiles vendored C/asm via the cc crate, which
       # needs per-target CC/CXX/AR when cross-compiling.
-      - name: Build amd64 binary
+      - name: Build amd64 binaries
         run: |
-          cargo build --release --target x86_64-unknown-linux-gnu
+          cargo build --release --features exporter --bins \
+            --target x86_64-unknown-linux-gnu
           mkdir -p dist/linux-amd64
           strip target/x86_64-unknown-linux-gnu/release/stac-os-rs \
             -o dist/linux-amd64/stac-os-rs
+          strip target/x86_64-unknown-linux-gnu/release/stac-os-exporter \
+            -o dist/linux-amd64/stac-os-exporter
 
-      - name: Build arm64 binary
+      - name: Build arm64 binaries
         env:
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
           CC_aarch64_unknown_linux_gnu: aarch64-linux-gnu-gcc
           CXX_aarch64_unknown_linux_gnu: aarch64-linux-gnu-g++
           AR_aarch64_unknown_linux_gnu: aarch64-linux-gnu-ar
         run: |
-          cargo build --release --target aarch64-unknown-linux-gnu
+          cargo build --release --features exporter --bins \
+            --target aarch64-unknown-linux-gnu
           mkdir -p dist/linux-arm64
           aarch64-linux-gnu-strip target/aarch64-unknown-linux-gnu/release/stac-os-rs \
             -o dist/linux-arm64/stac-os-rs
+          aarch64-linux-gnu-strip target/aarch64-unknown-linux-gnu/release/stac-os-exporter \
+            -o dist/linux-arm64/stac-os-exporter
 
       - name: Set up QEMU
         uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4
