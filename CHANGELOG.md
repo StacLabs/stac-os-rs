@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `?f=parquet` (alias `geoparquet`) on every item-search and
+  items-listing route (GET only): answers `303 See Other` to
+  `{EXPORTER_URL}/export?src=<request path+query with f=ndjson>` —
+  the new `stac-os-exporter` sidecar replays the `?f=ndjson` stream,
+  writes a stac-geoparquet file to `EXPORT_DIR/{sha256(f|src)}.parquet`,
+  and serves it under `/exports/` with HTTP `Range` support.
+  Concurrent exports of the same query dedupe on a `.building`
+  marker (`202` + `Location` poll). POST `f=parquet` is a `400`
+  (a `303` can't carry the body); `EXPORTER_URL` unset is the same
+  not-enabled `400` as a `STAC_ENABLED_FORMATS` exclusion
+- `stac-os-exporter` binary (`src/bin/exporter.rs`, `exporter` cargo
+  feature keeping arrow/parquet deps out of the API binary): env
+  `API_BASE_URL`, `EXPORT_DIR`, `EXPORT_MAX_ITEMS` (413),
+  `EXPORT_NULL_GEOMETRY` (`skip` drops `geometry: null` items —
+  unencodable by `stac::geoparquet` today — vs. default `error`
+  422), `EXPORTER_PORT`. Ship as a second container of the same
+  image (`command: ["stac-os-exporter"]`)
+
 ## [0.10.0] - 2026-11-28
 
 ### Added

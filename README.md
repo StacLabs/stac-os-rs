@@ -17,6 +17,7 @@ The following organizations have contributed time and/or funding to support the 
 
 ## Latest News
 
+- **12/01/2026:** 📦 **`?f=parquet` GeoParquet exports via `stac-os-exporter`** — every item-search and items-listing route now accepts `?f=parquet` (alias `geoparquet`) and `303`s to the new exporter sidecar, which replays the request's `?f=ndjson` stream into a ZSTD-compressed [stac-geoparquet](https://github.com/stac-utils/stac-geoparquet) file and serves it with `Range` support for DuckDB, Polars, GDAL, and `rustac`. Same image, `command: ["stac-os-exporter"]` — see [Item export formats](#item-export-formats-f).
 - **11/22/2026:** 🚰 **`?f=ndjson` streaming item export** — every item-search and items-listing route now accepts `?f=ndjson` (alias `geojsonseq`) and returns the **entire result set** as newline-delimited STAC Items (`application/x-ndjson`), streamed straight from OpenSearch `_source` bytes in O(page) memory. Pipe a search URL into `jq`, `rustac`, `ogr2ogr`, or DuckDB's `read_json` — no pagination, no FeatureCollection envelope, no client-side page chasing. See [Item export formats](#item-export-formats-f).
 
 - **11/21/2026:** ⚡ **Raw `RawValue` read path lands** ([PR #31](https://github.com/StacLabs/stac-os-rs/pull/31)) — item reads (`/search`, `/catalogs/{id}/search`, and both items listings) now decode OpenSearch hits as `serde_json::value::RawValue` envelopes: `geometry`, `properties`, and `assets` are never DOM-parsed on the way out. Docs with no stored `links`, no `fields` filter, and no field exclusions get their generated `links` spliced in textually. Measured on the standard `stac-api-load-testing` workload (4 collections, 2,000 items, 8 locust workers): **~17% more requests/sec at every concurrency level** (2,268 vs 1,931 rps at 100 users) with p99 latency ~18% lower — and ~35% faster handler-side on heavy ~100 KB items. The same change fixed items listings silently *overwriting* `links` — discarding stored **user** links like `license` — they now merge exactly like `/search`.
@@ -155,17 +156,19 @@ Status codes: `201` create (Mode A), `200` link (Mode B `{"id": ...}`) / update,
 
 ## Item export formats (`?f=`)
 
-Item endpoints accept the OGC Features `?f=` output-format parameter. `?f=geojson` (or `json`, or omitting `f`) is the standard paginated `FeatureCollection` response; `?f=ndjson` (alias `geojsonseq`) switches to a **streaming export** of the entire result set as newline-delimited JSON (`application/x-ndjson`) — one complete STAC Item per line.
+Item endpoints accept the OGC Features `?f=` output-format parameter. `?f=geojson` (or `json`, or omitting `f`) is the standard paginated `FeatureCollection` response; `?f=ndjson` (alias `geojsonseq`) switches to a **streaming export** of the entire result set as newline-delimited JSON (`application/x-ndjson`) — one complete STAC Item per line; `?f=parquet` (alias `geoparquet`) redirects to the **`stac-os-exporter` sidecar**, which materializes the same result set as a stac-geoparquet file.
 
 **Supported routes**
 
-| Method | Path | `?f=ndjson` behavior |
-|---|---|---|
-| GET/POST | `/search` | Streams all registry-wide matches |
-| GET/POST | `/catalogs/search` | Same (root scope) |
-| GET/POST | `/catalogs/{catalog_id}/search` | Streams all in-scope matches |
-| GET | `/collections/{collection_id}/items` | Streams all items in the collection (respecting `filter`/`query`/`bbox`/`datetime`/`ids`/`q`/`sortby`) |
-| GET | `/catalogs/{catalog_id}/collections/{collection_id}/items` | Same, with scoped links |
+| Method | Path | `?f=ndjson` | `?f=parquet` |
+|---|---|---|---|
+| GET/POST | `/search` | Streams all registry-wide matches | GET only — `303` to exporter |
+| GET/POST | `/catalogs/search` | Same (root scope) | GET only — `303` to exporter |
+| GET/POST | `/catalogs/{catalog_id}/search` | Streams all in-scope matches | GET only — `303` to exporter |
+| GET | `/collections/{collection_id}/items` | Streams all items in the collection (respecting `filter`/`query`/`bbox`/`datetime`/`ids`/`q`/`sortby`) | `303` to exporter |
+| GET | `/catalogs/{catalog_id}/collections/{collection_id}/items` | Same, with scoped links | `303` to exporter |
+
+A POST body can't survive a `303`, so `f=parquet` in a POST body (or `?f=parquet` on a POST route) is a `400` — use the equivalent GET URL.
 
 **Why use it**
 
@@ -194,9 +197,13 @@ curl -s -X POST http://localhost:3000/search \
   -d '{"f": "ndjson", "filter": {"op": ">", "args": [{"property": "properties.eo:cloud_cover"}, 90]}}'
 ```
 
-`f` accepts `geojson`/`json`/`ndjson`/`geojsonseq` — anything else (or a non-string `f` in a POST body) is a `400`. `fields` filters and `EXCLUDED_FROM_ITEMS` exclusions apply to the streamed items the same way they do to the FeatureCollection response.
+`f` accepts `geojson`/`json`/`ndjson`/`geojsonseq`/`parquet`/`geoparquet` — anything else (or a non-string `f` in a POST body) is a `400`. `fields` filters and `EXCLUDED_FROM_ITEMS` exclusions apply to the streamed items the same way they do to the FeatureCollection response.
 
-**Formats can be disabled** — `STAC_ENABLED_FORMATS=geojson` turns off the NDJSON export entirely: `?f=ndjson` (and `geojsonseq`) then get a `400` saying the format isn't enabled, while FeatureCollection responses are untouched. Useful when an operator wants exports off rather than just bounded. `geojson` itself can't be disabled — it's the wire format.
+**`?f=parquet` — the `stac-os-exporter` sidecar.** `?f=parquet` answers `303 See Other` to `{EXPORTER_URL}/export?src=<this request with f=ndjson>&f=parquet`. The exporter — a second container running the `stac-os-exporter` binary — replays `src` against `API_BASE_URL` (it consumes the API's own `?f=ndjson` stream; nothing is shared between the containers), parses each item, and writes a [stac-geoparquet](https://github.com/stac-utils/stac-geoparquet) file to `EXPORT_DIR/files/{sha256(f|src)}.parquet`, then `303`s the client to `/exports/{key}.parquet` where `ServeDir` answers `Range` requests (`.building` markers and `.tmp` work files live outside the served `files/` root and are never HTTP-reachable). Repeated or concurrent exports of the same query dedupe on the file key — an in-flight build (or a build queue past `EXPORT_MAX_BUILDS`) yields `202` + `Location` to poll. Files are ZSTD-compressed with `geo` + `stac-geoparquet` metadata, so DuckDB, Polars, GDAL, and `rustac` read them directly. Items with `geometry: null` (legal STAC, currently unencodable by `stac::geoparquet`) fail the build unless `EXPORT_NULL_GEOMETRY=skip`.
+
+**Export retention is unbounded** — finished files are immutable snapshots keyed by `sha256(f|src)`: catalog changes never invalidate them, and there is no TTL or disk-cap eviction yet. Distinct queries produce distinct files, so a public deployment should treat `EXPORT_DIR` as growing without bound (external cleanup — e.g. a cron `find -mtime` — is the current answer). Build concurrency is capped by `EXPORT_MAX_BUILDS`, which bounds CPU/memory but not queue depth.
+
+**Formats can be disabled** — `STAC_ENABLED_FORMATS=geojson` turns off the NDJSON export entirely: `?f=ndjson` (and `geojsonseq`) then get a `400` saying the format isn't enabled, while FeatureCollection responses are untouched. Useful when an operator wants exports off rather than just bounded. `geojson` itself can't be disabled — it's the wire format. `?f=parquet` additionally requires `EXPORTER_URL` to be set — without it, the same not-enabled `400` applies.
 
 **Export ceiling** — a full-catalog dump means sequential `search_after` fetches against OpenSearch plus a long-lived response; several concurrent unbounded exports add real load. Set [`STAC_MAX_EXPORT_ITEMS`](#configuration-reference) to cap the result set a single `?f=ndjson` request may stream: when `numberMatched` exceeds it the request fails fast with `413` (the matched count is known from the first page, so the cap costs nothing and never yields a truncated stream). Unset = unlimited. The cap only applies to `?f=ndjson` — normal paginated FeatureCollection responses are unaffected.
 
@@ -270,7 +277,8 @@ All variables are read once at startup — changing them requires a restart.
 | `STAC_DEFAULT_ITEM_LIMIT` | Default page size for item listings and `/search` when `limit` isn't given. | `10` | Optional |
 | `STAC_GLOBAL_ITEM_MAX_LIMIT` | Hard cap on item page size — larger `limit` values clamp to this. | none | Optional |
 | `STAC_MAX_EXPORT_ITEMS` | Max items a single `?f=ndjson` export may stream — larger result sets fail fast with `413` (see [Item export formats](#item-export-formats-f)). | none (unlimited) | Optional |
-| `STAC_ENABLED_FORMATS` | Comma-separated `?f=` allowlist (`geojson`, `ndjson`). A disabled format gets a `400`; `geojson` can't be removed — it's the wire format. Unknown names fail startup. | all formats | Optional |
+| `STAC_ENABLED_FORMATS` | Comma-separated `?f=` allowlist (`geojson`, `ndjson`, `parquet`). A disabled format gets a `400`; `geojson` can't be removed — it's the wire format. Unknown names fail startup. | all formats | Optional |
+| `EXPORTER_URL` | Public base URL of the `stac-os-exporter` sidecar — `?f=parquet` answers `303` to `{EXPORTER_URL}/export`. Unset = parquet requests are a `400`. | none | Optional |
 
 **Filtering & Exclusions**
 
@@ -287,6 +295,18 @@ All variables are read once at startup — changing them requires a restart.
 | `DATABASE_REFRESH` | Refresh policy on writes: `false` accepts up-to-`refresh_interval` search lag (GET-by-id stays real-time) — the fast ingest setting; `true` refreshes inline before responding; `wait_for` parks until the next refresh tick. Hierarchy link/unlink and PATCH writes force `true` regardless — they need same-flow read-after-write (upstream `patch_item` forces it too). `compose.yml` sets `true`, mirroring sfeos's own compose override. | `false` | Optional |
 | `FREE_TEXT_FIELDS` | Comma-separated `multi_match` field list for item free-text `q` (`/search`, `/catalogs/*/search`, `/collections/{id}/items`) — boost syntax allowed (e.g. `properties.title^3,properties.my_field`). Set this to search custom properties. | `id, collection, properties.title^3, properties.description, properties.keywords` | Optional |
 | `REQUIRE_IF_MATCH` | `true` = writes that accept an `If-Match` precondition require the header — a missing one returns 428 (checked before body parsing/validation). | `false` | Optional |
+
+**Exporter sidecar (`stac-os-exporter`)** — run as a second container of the same image (`command: ["stac-os-exporter"]`, see `compose.yml`):
+
+| Variable | Description | Default | Required |
+|----------|-------------|---------|----------|
+| `API_BASE_URL` | Internal base URL `/export` replays `src` against — the API's `?f=ndjson` stream is the build input. | `http://localhost:3000` | Optional |
+| `EXPORT_DIR` | Job directory — `.building` markers and `.parquet.tmp` work files at its root, finished files under `files/` (the only subtree `/exports/` serves, with `Range` support). | `./exports` | Optional |
+| `EXPORT_MAX_BUILDS` | Concurrent build cap — requests over the limit get the same `202` + `Location` poll as an in-flight export. | `4` | Optional |
+| `EXPORT_MAX_ITEMS` | Build aborts `413` past this item count — the API's `STAC_MAX_EXPORT_ITEMS` may already bound the `src` stream. | none (unlimited) | Optional |
+| `EXPORT_REQUEST_TIMEOUT` | Seconds before a `src` replay request is aborted — bounds a stalled upstream so its `.building` marker can't pin a key forever. | `3600` | Optional |
+| `EXPORT_NULL_GEOMETRY` | `skip` drops items with `geometry: null` (legal STAC, unencodable by `stac::geoparquet` today); default `error` fails the build `422`. | `error` | Optional |
+| `EXPORTER_PORT` | Listen port. | `3001` | Optional |
 
 Upstream sfeos env vars **not yet wired** — planned but currently inert if set: `ENABLE_REDIS_QUEUE`/`VALIDATE_BEFORE_QUEUE` (async writes), `MAX_BATCH_SIZE` (chunked batch writes), custom-mapping/sort-remap vars, and the `ES_*` connection family (we take a single `OPENSEARCH_URL`).
 

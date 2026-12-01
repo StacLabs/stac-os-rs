@@ -624,6 +624,81 @@ async fn test_search_ndjson_token_resume() {
 }
 
 #[tokio::test]
+async fn test_search_parquet_redirect() {
+    // `?f=parquet` → 303 to `{EXPORTER_URL}/export?src=<path+query
+    // with f=ndjson>&f=parquet`. No exporter configured = same
+    // not-enabled 400 as a STAC_ENABLED_FORMATS exclusion.
+    let Some((app, _)) = test_app_flags(TestFlags {
+        exporter_url: Some("http://exporter:3001".to_string()),
+        ..Default::default()
+    })
+    .await
+    else {
+        eprintln!("skipping: OpenSearch unreachable");
+        return;
+    };
+    let cat = uniq("it-pq");
+    let col = uniq("it-pq-col");
+    call(&app, "POST", "/catalogs", Some(catalog(&cat))).await;
+    call(
+        &app,
+        "POST",
+        &format!("/catalogs/{cat}/collections"),
+        Some(collection(&col)),
+    )
+    .await;
+    call(
+        &app,
+        "POST",
+        &format!("/catalogs/{cat}/collections/{col}/items"),
+        Some(item(&uniq("it-pq-item"))),
+    )
+    .await;
+
+    for path in [
+        format!("/catalogs/{cat}/search?f=parquet&collections={col}"),
+        format!("/catalogs/{cat}/collections/{col}/items?f=parquet"),
+        format!("/collections/{col}/items?f=parquet"),
+        "/search?f=geoparquet".to_string(),
+    ] {
+        let (s, headers, _) = call_raw(&app, "GET", &path, None).await;
+        assert_eq!(s, StatusCode::SEE_OTHER, "{path}");
+        let location = headers.get("location").unwrap().to_str().unwrap();
+        let url = url::Url::parse(location).expect(location);
+        assert_eq!(url.origin().ascii_serialization(), "http://exporter:3001");
+        assert_eq!(url.path(), "/export");
+        let pairs: std::collections::HashMap<_, _> = url
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert_eq!(pairs["f"], "parquet");
+        let src = pairs["src"].clone();
+        assert!(src.contains("f=ndjson"), "{src}");
+        if path.contains("collections=") {
+            assert!(src.contains(&format!("collections={col}")), "{src}");
+        }
+    }
+
+    // POST `f=parquet` can't be a 303 (the body wouldn't survive).
+    let (s, _) = call(
+        &app,
+        "POST",
+        &format!("/catalogs/{cat}/search"),
+        Some(json!({"f": "parquet"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    // No EXPORTER_URL → `?f=parquet` is a not-enabled 400.
+    let Some((app2, _)) = test_app(true).await else {
+        return;
+    };
+    let (s, body) = call(&app2, "GET", "/search?f=parquet", None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(body["detail"].as_str().unwrap().contains("not enabled"));
+}
+
+#[tokio::test]
 async fn test_search_bbox_datetime_intersects_ids() {
     let Some(state) = test_state(true).await else {
         eprintln!("skipping: OpenSearch unreachable");

@@ -34,6 +34,7 @@ pub async fn list_collection_items(
     RawQuery(raw): RawQuery,
     Query(query): Query<ListQuery>,
     State(state): State<Arc<AppState>>,
+    uri: axum::http::Uri,
 ) -> Result<Response, ApiError> {
     if state
         .store
@@ -43,11 +44,24 @@ pub async fn list_collection_items(
     {
         return Err(ApiError::NotFound(collection_id));
     }
-    let (mut collection, limit, next_vals, prev_vals) =
-        match items_page(&state, std::slice::from_ref(&collection_id), &query, None).await? {
-            ItemsPage::Stream(resp) => return Ok(resp),
-            ItemsPage::Page(collection, limit, next, prev) => (collection, limit, next, prev),
-        };
+    // The raw request URI — decoded path params (e.g. an id containing
+    // `?`) would corrupt the `src` the exporter replays.
+    let src = uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or_else(|| uri.path());
+    let (mut collection, limit, next_vals, prev_vals) = match items_page(
+        &state,
+        std::slice::from_ref(&collection_id),
+        &query,
+        None,
+        src,
+    )
+    .await?
+    {
+        ItemsPage::Resp(resp) => return Ok(resp),
+        ItemsPage::Page(collection, limit, next, prev) => (collection, limit, next, prev),
+    };
     collection.links.push(link_json(
         format!("{}/collections/{collection_id}/items", state.base_url),
         "self",
@@ -446,17 +460,24 @@ pub async fn list_scoped_items(
     RawQuery(raw): RawQuery,
     Query(query): Query<ListQuery>,
     State(state): State<Arc<AppState>>,
+    uri: axum::http::Uri,
 ) -> Result<Response, ApiError> {
     require_scoped_collection(&state, &catalog_id, &collection_id).await?;
+    // Raw request URI for the same reason as `list_collection_items`.
+    let src = uri
+        .path_and_query()
+        .map(|pq| pq.as_str())
+        .unwrap_or_else(|| uri.path());
     let (mut collection, limit, next_vals, prev_vals) = match items_page(
         &state,
         std::slice::from_ref(&collection_id),
         &query,
         Some(&catalog_id),
+        src,
     )
     .await?
     {
-        ItemsPage::Stream(resp) => return Ok(resp),
+        ItemsPage::Resp(resp) => return Ok(resp),
         ItemsPage::Page(collection, limit, next, prev) => (collection, limit, next, prev),
     };
     collection.links.push(link_json(
@@ -481,9 +502,10 @@ pub async fn list_scoped_items(
 }
 
 /// `items_page` outcome — a normal paginated FeatureCollection, or a
-/// ready-made streaming response for `?f=ndjson`.
+/// ready-made response for a non-paginated `?f=` (`?f=ndjson` stream,
+/// `?f=parquet` exporter redirect).
 enum ItemsPage {
-    Stream(Response),
+    Resp(Response),
     /// The collection, the effective page size (`limit=` the page
     /// links must advertise), and the `next`/`prev` cursor values.
     Page(
@@ -497,12 +519,16 @@ enum ItemsPage {
 /// Shared items-listing pipeline: `?limit=&token=` + the features-binding
 /// filters (`ids`/`query`/`filter`/`bbox`/`datetime`/`q`) -> paginated search.
 /// `scoped_catalog_id` selects scoped vs canonical item link paths.
-/// `?f=ndjson` short-circuits to an unpaginated item stream.
+/// `src` is the request's path+query — `?f=parquet` replays it (with
+/// `f=ndjson`) as the exporter's stream source.
+/// `?f=ndjson` short-circuits to an unpaginated item stream;
+/// `?f=parquet` short-circuits to the exporter redirect.
 async fn items_page(
     state: &Arc<AppState>,
     collections: &[String],
     query: &ListQuery,
     scoped_catalog_id: Option<&str>,
+    src: &str,
 ) -> Result<ItemsPage, ApiError> {
     check_filter_crs(query.filter_crs.as_deref())?;
     let format = item_format(query.f.as_deref(), &state.enabled_formats)?;
@@ -617,8 +643,11 @@ async fn items_page(
             item_sort_clauses(&search.items.sortby).len(),
         )?);
     }
+    if format == ItemFormat::Parquet {
+        return export_redirect(state, src, "parquet").map(ItemsPage::Resp);
+    }
     if format == ItemFormat::NdJson {
-        return Ok(ItemsPage::Stream(
+        return Ok(ItemsPage::Resp(
             ndjson_response(
                 state,
                 collections,
@@ -1174,6 +1203,14 @@ async fn create_items_batch(
                 ),
                 "validation_errors": validation_grouped,
                 "conflict_errors": conflict_errors,
+                // Admission + database member errors — otherwise an
+                // all-skipped batch (e.g. every member's `collection`
+                // mismatches the path) reports only a bare
+                // `skipped_total` with no explanation.
+                "errors": member_errors
+                    .iter()
+                    .map(|(id, msg)| json!({"id": id, "msg": msg}))
+                    .collect::<Vec<_>>(),
             }),
         ));
     }

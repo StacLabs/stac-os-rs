@@ -108,6 +108,8 @@ pub struct TestFlags {
     /// `geojson` can't be disabled: it's forced on like the real env
     /// parse does.
     pub enabled_formats: Option<std::collections::HashSet<stac_os_rs::handlers::ItemFormat>>,
+    /// `EXPORTER_URL` — exporter sidecar base `?f=parquet` 303s to.
+    pub exporter_url: Option<String>,
     /// `FREE_TEXT_FIELDS` override — `None` uses the upstream defaults.
     pub free_text_fields: Option<Vec<String>>,
 }
@@ -229,6 +231,7 @@ async fn test_state_opts(
                 s
             })
             .unwrap_or_else(stac_os_rs::handlers::all_item_formats),
+        exporter_url: flags.exporter_url,
         free_text_fields: flags
             .free_text_fields
             .clone()

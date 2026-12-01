@@ -10,9 +10,31 @@ services:
       OPENSEARCH_URL: http://opensearch:9200
       ENABLE_TRANSACTIONS_EXTENSIONS: "true"
       ENABLE_COLLECTIONS_SEARCH_ROUTE: "true"
+      # `?f=parquet` 303s here — must be the *client-visible* exporter
+      # address (MapLibre/QGIS follow the redirect directly).
+      EXPORTER_URL: http://localhost:3001
     depends_on:
       opensearch:
         condition: service_healthy
+
+  # `stac-os-exporter` — same image, `exporter`-feature binary.
+  # `/export?src=<api path+query>` replays the API's `?f=ndjson`
+  # stream into a materialized file under EXPORT_DIR, served with
+  # HTTP Range.
+  exporter:
+    image: ghcr.io/staclabs/stac-os-rs:latest
+    container_name: stac-os-exporter
+    command: ["stac-os-exporter"]
+    ports:
+      - "3001:3001"
+    environment:
+      API_BASE_URL: http://api:3000
+      EXPORT_DIR: /data/exports
+    volumes:
+      - export-data:/data/exports
+    depends_on:
+      api:
+        condition: service_started
 
   opensearch:
     image: opensearchproject/opensearch:3.8.0
@@ -43,3 +65,4 @@ services:
 
 volumes:
   opensearch-data:
+  export-data:

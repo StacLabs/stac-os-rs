@@ -3,11 +3,23 @@ name = "stac-os-rs"
 version = "0.10.0"
 edition = "2021"
 
+[[bin]]
+name = "stac-os-exporter"
+path = "src/bin/exporter.rs"
+required-features = ["exporter"]
+
+[features]
+# `stac-os-exporter` sidecar — materialized `?f=` exports (parquet
+# today, flatgeobuf later). Keeps the arrow/parquet dep tree out of
+# the API binary: build with `--features exporter --bin stac-os-exporter`.
+exporter = ["stac/geoparquet", "tower-http/fs", "reqwest/stream", "dep:sha2"]
+
 [dependencies]
 # Web Framework & Tokio Runtime
 axum = "0.8"
 tokio = { version = "1.0", features = ["full"] }
 tower-http = { version = "0.7", features = ["compression-br", "compression-gzip", "cors", "trace"] }
+sha2 = { version = "0.10", optional = true }
 
 # Data Modeling & Serialization
 serde = { version = "1.0", features = ["derive"] }

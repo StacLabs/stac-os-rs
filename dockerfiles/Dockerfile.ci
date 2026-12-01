@@ -16,7 +16,11 @@ RUN apt-get update \
     && rm -rf /var/lib/apt/lists/* \
     && useradd -r -u 10001 stac
 
-COPY dist/linux-${TARGETARCH}/stac-os-rs /usr/local/bin/
+COPY dist/linux-${TARGETARCH}/stac-os-rs dist/linux-${TARGETARCH}/stac-os-exporter /usr/local/bin/
+
+# EXPORT_DIR mount point must exist and be writable by `stac` —
+# named volumes inherit image-dir ownership.
+RUN mkdir -p /data/exports && chown stac:stac /data/exports
 
 USER stac
 EXPOSE 3000

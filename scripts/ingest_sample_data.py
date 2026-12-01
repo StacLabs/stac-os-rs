@@ -13,7 +13,10 @@ The folder layout mirrors the desired hierarchy:
                     items/*.json        -> POST /catalogs/{id}/collections/{cid}/items
 
 Resource ids come from each JSON document's "id" field; folder names are
-organizational (keep them matching the doc id for readability).
+organizational (keep them matching the doc id for readability). Root-level
+leftovers are also ingested: `sample_data/collection.json` goes to the global
+`/collections` namespace and FeatureCollection siblings (e.g.
+`sentinel-s2-l2a-cogs_0_100.json`) batch-post their items into it.
 
 Requires the transaction extension (ENABLE_TRANSACTIONS_EXTENSIONS=true) —
 all endpoints used here are writes.
@@ -132,6 +135,27 @@ def main() -> int:
         if collections_dir.is_dir():
             for col_dir in sorted(p for p in collections_dir.iterdir() if p.is_dir()):
                 ingest_collection(args.api, cat_id, col_dir, 1)
+
+    # Root-level leftovers: a bare `collection.json` goes to the global
+    # `/collections` namespace, and any FeatureCollection sibling files
+    # batch-post their items into it (the batch endpoint rewrites each
+    # member's `collection` to the path id, so member ids don't need to
+    # match the collection doc).
+    root_collection = args.data / "collection.json"
+    if root_collection.is_file():
+        collection = load(root_collection)
+        col_id = collection["id"]
+        status = post(args.api, "/collections", collection)
+        if emit(status, "collection", f"{col_id} (root)", 0):
+            for fc_path in sorted(args.data.glob("*.json")):
+                if fc_path.name == "collection.json":
+                    continue
+                fc = load(fc_path)
+                if fc.get("type") != "FeatureCollection":
+                    continue
+                n = len(fc.get("features", []))
+                status = post(args.api, f"/collections/{col_id}/items", fc)
+                emit(status, f"items x{n}", fc_path.name, 1)
 
     print(f"\n{'Done.' if FAILED == 0 else f'{FAILED} request(s) failed.'}")
     return 0 if FAILED == 0 else 1

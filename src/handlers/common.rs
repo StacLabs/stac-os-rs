@@ -115,6 +115,11 @@ pub struct AppState {
     /// `STAC_ENABLED_FORMATS` — `?f=` values this server answers.
     /// `geojson` is the wire format and is always present.
     pub enabled_formats: HashSet<ItemFormat>,
+    /// `EXPORTER_URL` — public base URL of the `stac-os-exporter`
+    /// sidecar that materialized formats (`?f=parquet`) 303 to.
+    /// `None` = materialized formats can't be served: a `?f=parquet`
+    /// request is a 400, same as a `STAC_ENABLED_FORMATS` exclusion.
+    pub exporter_url: Option<String>,
 }
 
 impl AppState {
@@ -271,7 +276,8 @@ pub struct ListQuery {
     pub bbox: Option<String>,
     pub datetime: Option<String>,
     /// OGC Features `?f=` output format (`ndjson` for an unpaginated
-    /// item stream) — consumed by `items_page` only.
+    /// item stream, `parquet` for a materialized geoparquet export) —
+    /// consumed by `items_page` only.
     pub f: Option<String>,
 }
 
@@ -677,12 +683,15 @@ pub(crate) fn features_from_hits(
 }
 
 /// `?f=` output format (OGC Features convention): GeoJSON
-/// FeatureCollection by default, or newline-delimited items for
-/// unpaginated dumps (`ndjson`/`geojsonseq`).
+/// FeatureCollection by default, newline-delimited items for
+/// unpaginated dumps (`ndjson`/`geojsonseq`), or a materialized
+/// GeoParquet export built by the `stac-os-exporter` sidecar
+/// (`parquet`/`geoparquet`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ItemFormat {
     GeoJson,
     NdJson,
+    Parquet,
 }
 
 impl ItemFormat {
@@ -691,6 +700,7 @@ impl ItemFormat {
         match name {
             "geojson" | "json" => Some(Self::GeoJson),
             "ndjson" | "geojsonseq" => Some(Self::NdJson),
+            "parquet" | "geoparquet" => Some(Self::Parquet),
             _ => None,
         }
     }
@@ -699,7 +709,7 @@ impl ItemFormat {
 /// Every implemented `?f=` value — the `AppState.enabled_formats`
 /// default when `STAC_ENABLED_FORMATS` is unset.
 pub fn all_item_formats() -> HashSet<ItemFormat> {
-    [ItemFormat::GeoJson, ItemFormat::NdJson]
+    [ItemFormat::GeoJson, ItemFormat::NdJson, ItemFormat::Parquet]
         .into_iter()
         .collect()
 }
@@ -720,6 +730,58 @@ pub(crate) fn item_format(
         )));
     }
     Ok(fmt)
+}
+
+/// `?f=parquet` answer: `303 See Other` to the exporter sidecar's
+/// `/export` job endpoint. `path_and_query` is this API's own
+/// request URI — `f` is rewritten to `ndjson` so the exporter can
+/// replay it against `API_BASE_URL` and stream the same result set
+/// it materializes. No `EXPORTER_URL` configured = the format is
+/// effectively disabled, surfaced as the same not-enabled 400.
+pub(crate) fn export_redirect(
+    state: &AppState,
+    path_and_query: &str,
+    format_name: &str,
+) -> Result<Response, ApiError> {
+    let Some(exporter) = &state.exporter_url else {
+        return Err(ApiError::BadRequest(format!(
+            "Format '{format_name}' is not enabled on this server"
+        )));
+    };
+    let src = ndjson_src(path_and_query);
+    let location = format!(
+        "{}/export?{}",
+        exporter.trim_end_matches('/'),
+        url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs([("src", src.as_str()), ("f", format_name)])
+            .finish()
+    );
+    Ok((StatusCode::SEE_OTHER, [(header::LOCATION, location)]).into_response())
+}
+
+/// Rewrite `f` to `ndjson` in a `path?query` URI (appending it if
+/// absent) — the `src` the exporter replays to stream the result set.
+fn ndjson_src(path_and_query: &str) -> String {
+    let (path, query) = path_and_query
+        .split_once('?')
+        .unwrap_or((path_and_query, ""));
+    let mut pairs: Vec<(String, String)> = url::form_urlencoded::parse(query.as_bytes())
+        .map(|(k, v)| (k.into_owned(), v.into_owned()))
+        .collect();
+    let mut seen = false;
+    for (_, v) in pairs.iter_mut().filter(|(k, _)| k == "f") {
+        *v = "ndjson".to_string();
+        seen = true;
+    }
+    if !seen {
+        pairs.push(("f".to_string(), "ndjson".to_string()));
+    }
+    format!(
+        "{path}?{}",
+        url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(pairs)
+            .finish()
+    )
 }
 
 /// `?f=ndjson` response: every matching item as newline-delimited JSON,
@@ -1766,6 +1828,14 @@ mod tests {
             item_format(Some("geojsonseq"), &all).unwrap(),
             ItemFormat::NdJson
         );
+        assert_eq!(
+            item_format(Some("parquet"), &all).unwrap(),
+            ItemFormat::Parquet
+        );
+        assert_eq!(
+            item_format(Some("geoparquet"), &all).unwrap(),
+            ItemFormat::Parquet
+        );
         assert!(item_format(Some("xml"), &all).is_err());
 
         // `STAC_ENABLED_FORMATS=geojson`: `?f=ndjson` is a known-but-
@@ -1777,6 +1847,26 @@ mod tests {
             item_format(None, &geojson_only).unwrap(),
             ItemFormat::GeoJson
         );
+    }
+
+    #[test]
+    fn test_ndjson_src() {
+        // `f` rewritten, other params preserved (order may shift).
+        let src = ndjson_src("/search?collections=x&f=parquet&bbox=1,2,3,4");
+        assert!(src.starts_with("/search?"));
+        assert!(src.contains("f=ndjson"));
+        assert!(!src.contains("f=parquet"));
+        assert!(src.contains("collections=x"));
+        assert!(src.contains("bbox=1%2C2%2C3%2C4"));
+
+        // No `f` → appended.
+        let src = ndjson_src("/collections/c/items?limit=5");
+        assert!(src.contains("f=ndjson"));
+        assert!(src.contains("limit=5"));
+
+        // `geojsonseq` alias rewritten too.
+        let src = ndjson_src("/search?f=geojsonseq");
+        assert_eq!(src, "/search?f=ndjson");
     }
 
     fn children_links(rels: &[&str]) -> serde_json::Value {
