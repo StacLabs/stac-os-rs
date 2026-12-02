@@ -7,25 +7,49 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-12-01
+
 ### Added
 
 - `?f=parquet` (alias `geoparquet`) on every item-search and
   items-listing route (GET only): answers `303 See Other` to
   `{EXPORTER_URL}/export?src=<request path+query with f=ndjson>` —
   the new `stac-os-exporter` sidecar replays the `?f=ndjson` stream,
-  writes a stac-geoparquet file to `EXPORT_DIR/{sha256(f|src)}.parquet`,
-  and serves it under `/exports/` with HTTP `Range` support.
-  Concurrent exports of the same query dedupe on a `.building`
-  marker (`202` + `Location` poll). POST `f=parquet` is a `400`
-  (a `303` can't carry the body); `EXPORTER_URL` unset is the same
-  not-enabled `400` as a `STAC_ENABLED_FORMATS` exclusion
+  writes a stac-geoparquet file to
+  `EXPORT_DIR/files/{sha256(f|src)}.parquet`, and serves it under
+  `/exports/` with HTTP `Range` support. Concurrent exports of the
+  same query dedupe on a `.building` marker (`202` + `Location`
+  poll). POST `f=parquet` is a `400` (a `303` can't carry the
+  body); `EXPORTER_URL` unset is the same not-enabled `400` as a
+  `STAC_ENABLED_FORMATS` exclusion
 - `stac-os-exporter` binary (`src/bin/exporter.rs`, `exporter` cargo
   feature keeping arrow/parquet deps out of the API binary): env
   `API_BASE_URL`, `EXPORT_DIR`, `EXPORT_MAX_ITEMS` (413),
   `EXPORT_NULL_GEOMETRY` (`skip` drops `geometry: null` items —
   unencodable by `stac::geoparquet` today — vs. default `error`
-  422), `EXPORTER_PORT`. Ship as a second container of the same
-  image (`command: ["stac-os-exporter"]`)
+  422), `EXPORT_MAX_BUILDS` (concurrent-build cap, default 4 —
+  over-limit callers get the standard `202` poll), `EXPORT_REQUEST_TIMEOUT`
+  (seconds, default 3600) + a 10 s connect timeout on the upstream
+  replay, `EXPORTER_PORT`. Permissive CORS (same posture as the API)
+  so browser clients can follow the redirect chain and fetch
+  `/exports/` files. Ship as a second container of the same image
+  (`command: ["stac-os-exporter"]`); the published image now
+  carries both binaries and pre-creates a writable `/data/exports`
+
+### Changed
+
+- Batch item-create responses that fail admission on *every* member
+  now carry an `errors` array naming each skipped item and the
+  reason — previously the `400` body reported only
+  `created_total: 0` / `skipped_total` with no diagnostics
+
+### Fixed
+
+- `scripts/ingest_sample_data.py` now ingests the root-level
+  `sample_data/collection.json` + FeatureCollection files (the
+  100-item `sentinel-s2-l2a-cogs` sample) alongside the catalogs
+  tree — previously only 6 items landed. The sample collection id
+  is aligned with the id its items declare
 
 ## [0.10.0] - 2026-11-28
 
@@ -591,7 +615,8 @@ implementing the core spec plus the multi-tenant-catalogs extension.
 - ~150 Rust tests (incl. a port of upstream's `test_catalogs.py`) and a
   vendored sfeos API suite under `tests/upstream/` running over HTTP
 
-[Unreleased]: https://github.com/StacLabs/stac-os-rs/compare/v0.10.0...main
+[Unreleased]: https://github.com/StacLabs/stac-os-rs/compare/v0.11.0...main
+[0.11.0]: https://github.com/StacLabs/stac-os-rs/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/StacLabs/stac-os-rs/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/StacLabs/stac-os-rs/compare/v0.8.1...v0.9.0
 [0.8.1]: https://github.com/StacLabs/stac-os-rs/compare/v0.8.0...v0.8.1
