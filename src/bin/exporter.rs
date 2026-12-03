@@ -513,23 +513,186 @@ fn infer_columns(rows: &[FgbRow]) -> Vec<ColSpec> {
     columns
 }
 
-/// Write the row set as a FlatGeobuf dataset: heterogeneous
-/// `GeometryType::Unknown` (the crate's defaults detect a uniform
-/// type and promote to multi, GDAL-style), CRS EPSG:4326 — STAC
-/// geometries are always WGS84 lon/lat — and the default
+/// FlatGeobuf geometry type for one GeoJSON geometry value.
+fn fgb_geometry_type(value: &geojson::GeometryValue) -> flatgeobuf::GeometryType {
+    use flatgeobuf::GeometryType;
+    match value {
+        geojson::GeometryValue::Point { .. } => GeometryType::Point,
+        geojson::GeometryValue::MultiPoint { .. } => GeometryType::MultiPoint,
+        geojson::GeometryValue::LineString { .. } => GeometryType::LineString,
+        geojson::GeometryValue::MultiLineString { .. } => GeometryType::MultiLineString,
+        geojson::GeometryValue::Polygon { .. } => GeometryType::Polygon,
+        geojson::GeometryValue::MultiPolygon { .. } => GeometryType::MultiPolygon,
+        geojson::GeometryValue::GeometryCollection { .. } => GeometryType::GeometryCollection,
+    }
+}
+
+/// The type a geometry becomes under the writer's GDAL-style
+/// single-to-multi promotion.
+fn promoted_geometry_type(geometry_type: flatgeobuf::GeometryType) -> flatgeobuf::GeometryType {
+    use flatgeobuf::GeometryType;
+    match geometry_type {
+        GeometryType::LineString => GeometryType::MultiLineString,
+        GeometryType::Polygon => GeometryType::MultiPolygon,
+        t => t,
+    }
+}
+
+/// The dataset-wide geometry layout FlatGeobuf requires in its
+/// header, inferred before any rows are written.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct GeometryLayout {
+    geometry_type: flatgeobuf::GeometryType,
+    promote_to_multi: bool,
+    has_z: bool,
+    /// True when a mixed 2D/3D input must be normalized by padding
+    /// missing z coordinates to zero.
+    pad_z: bool,
+}
+
+#[derive(Default)]
+struct DimensionScan {
+    planar: bool,
+    vertical: bool,
+}
+
+fn scan_position_dimensions(position: &geojson::Position, scan: &mut DimensionScan) {
+    if position.len() >= 3 {
+        scan.vertical = true;
+    } else {
+        scan.planar = true;
+    }
+}
+
+fn scan_geometry_dimensions(value: &geojson::GeometryValue, scan: &mut DimensionScan) {
+    match value {
+        geojson::GeometryValue::Point { coordinates } => {
+            scan_position_dimensions(coordinates, scan);
+        }
+        geojson::GeometryValue::MultiPoint { coordinates }
+        | geojson::GeometryValue::LineString { coordinates } => {
+            for position in coordinates {
+                scan_position_dimensions(position, scan);
+            }
+        }
+        geojson::GeometryValue::MultiLineString { coordinates }
+        | geojson::GeometryValue::Polygon { coordinates } => {
+            for position in coordinates.iter().flatten() {
+                scan_position_dimensions(position, scan);
+            }
+        }
+        geojson::GeometryValue::MultiPolygon { coordinates } => {
+            for position in coordinates.iter().flatten().flatten() {
+                scan_position_dimensions(position, scan);
+            }
+        }
+        geojson::GeometryValue::GeometryCollection { geometries } => {
+            for geometry in geometries {
+                scan_geometry_dimensions(&geometry.value, scan);
+            }
+        }
+    }
+}
+
+fn pad_position_z(position: &mut geojson::Position) {
+    if position.len() == 2 {
+        let mut coordinates = position.as_slice().to_vec();
+        coordinates.push(0.0);
+        *position = geojson::Position::from(coordinates);
+    }
+}
+
+fn pad_geometry_z(value: &mut geojson::GeometryValue) {
+    match value {
+        geojson::GeometryValue::Point { coordinates } => pad_position_z(coordinates),
+        geojson::GeometryValue::MultiPoint { coordinates }
+        | geojson::GeometryValue::LineString { coordinates } => {
+            coordinates.iter_mut().for_each(pad_position_z);
+        }
+        geojson::GeometryValue::MultiLineString { coordinates }
+        | geojson::GeometryValue::Polygon { coordinates } => {
+            coordinates.iter_mut().flatten().for_each(pad_position_z);
+        }
+        geojson::GeometryValue::MultiPolygon { coordinates } => {
+            coordinates
+                .iter_mut()
+                .flatten()
+                .flatten()
+                .for_each(pad_position_z);
+        }
+        geojson::GeometryValue::GeometryCollection { geometries } => {
+            for geometry in geometries {
+                pad_geometry_z(&mut geometry.value);
+            }
+        }
+    }
+}
+
+/// Infer the dataset geometry layout across the buffered items. A
+/// homogeneous set keeps a precise header type; an incompatible mix
+/// uses spec-supported `Unknown` with per-feature types. Detection is
+/// deterministic rather than dependent on which item happens to write
+/// first. FlatGeobuf dimensionality is likewise file-wide: all-3D
+/// input stays 3D, while a mixed 2D/3D set is normalized by padding
+/// missing z coordinates to zero (the same elevation assumption STAC
+/// uses for 3D bbox filtering).
+fn infer_geometry_layout(items: &[stac::Item]) -> GeometryLayout {
+    use flatgeobuf::GeometryType;
+    let mut types = std::collections::BTreeSet::new();
+    let mut dimensions = DimensionScan::default();
+    for item in items {
+        let geometry = item
+            .geometry
+            .as_ref()
+            .expect("null-geometry items are filtered at ingest");
+        types.insert(promoted_geometry_type(fgb_geometry_type(&geometry.value)));
+        scan_geometry_dimensions(&geometry.value, &mut dimensions);
+    }
+    let (geometry_type, promote_to_multi) = if types.len() == 1 {
+        (
+            types.into_iter().next().unwrap_or(GeometryType::Unknown),
+            true,
+        )
+    } else {
+        (GeometryType::Unknown, false)
+    };
+    GeometryLayout {
+        geometry_type,
+        promote_to_multi,
+        has_z: dimensions.vertical,
+        pad_z: dimensions.vertical && dimensions.planar,
+    }
+}
+
+/// Write the row set as a FlatGeobuf dataset, CRS EPSG:4326 — STAC
+/// geometries are always WGS84 lon/lat — with the default
 /// Hilbert-packed spatial index, which is what makes HTTP-Range
-/// bbox reads against `/exports/` worthwhile.
+/// bbox reads against `/exports/` worthwhile. Homogeneous rows keep a
+/// precise geometry header; heterogeneous rows use `Unknown` and
+/// per-feature geometry types.
 fn write_fgb(items: Vec<stac::Item>, out: impl std::io::Write) -> Result<(), ExportError> {
-    use flatgeobuf::{FgbCrs, FgbWriter, FgbWriterOptions, GeometryType};
+    use flatgeobuf::{FgbCrs, FgbWriter, FgbWriterOptions};
     use geozero::geojson::GeoJson;
     use geozero::{ColumnValue, PropertyProcessor};
 
+    let mut items = items;
+    let layout = infer_geometry_layout(&items);
+    if layout.pad_z {
+        for item in &mut items {
+            if let Some(geometry) = item.geometry.as_mut() {
+                pad_geometry_z(&mut geometry.value);
+            }
+        }
+    }
     let rows = into_rows(items);
     let columns = infer_columns(&rows);
     let mut fgb = FgbWriter::create_with_options(
         "items",
-        GeometryType::Unknown,
+        layout.geometry_type,
         FgbWriterOptions {
+            detect_type: false,
+            promote_to_multi: layout.promote_to_multi,
+            has_z: layout.has_z,
             crs: FgbCrs {
                 code: 4326,
                 ..Default::default()
@@ -733,12 +896,16 @@ mod tests {
         assert_eq!(null_geometry, 1);
     }
 
-    fn test_item(id: &str, properties: serde_json::Value) -> stac::Item {
+    fn test_item_with_geometry(
+        id: &str,
+        geometry: serde_json::Value,
+        properties: serde_json::Value,
+    ) -> stac::Item {
         serde_json::from_value(json!({
             "type": "Feature",
             "id": id,
             "stac_version": "1.1.0",
-            "geometry": {"type": "Point", "coordinates": [1.0, 2.0]},
+            "geometry": geometry,
             "properties": properties,
             "links": [],
             "assets": {"data": {"href": "https://example.com/data.tif"}},
@@ -746,6 +913,14 @@ mod tests {
             "stac_extensions": []
         }))
         .unwrap()
+    }
+
+    fn test_item(id: &str, properties: serde_json::Value) -> stac::Item {
+        test_item_with_geometry(
+            id,
+            json!({"type": "Point", "coordinates": [1.0, 2.0]}),
+            properties,
+        )
     }
 
     fn infer_col(items: Vec<stac::Item>) -> Vec<(String, flatgeobuf::ColumnType)> {
@@ -827,6 +1002,8 @@ mod tests {
         // Header: EPSG:4326, typed columns present.
         let header = reader.header();
         assert_eq!(header.crs().map(|c| c.code()), Some(4326));
+        assert_eq!(header.geometry_type(), flatgeobuf::GeometryType::Point);
+        assert!(!header.has_z());
         let names: Vec<String> = header
             .columns()
             .unwrap()
@@ -857,6 +1034,149 @@ mod tests {
         assert_eq!(seen.len(), 2);
         assert!(seen.contains(&("a".to_string(), 5, "2024-01-01T00:00:00Z".to_string())));
         assert!(seen.contains(&("b".to_string(), 7, "2024-01-02T00:00:00Z".to_string())));
+    }
+
+    #[test]
+    fn fgb_geometry_layout_homogeneous_and_compatible() {
+        use flatgeobuf::GeometryType;
+        let point = test_item("p", json!({"datetime": "2024-01-01T00:00:00Z"}));
+        assert_eq!(
+            infer_geometry_layout(&[point]),
+            GeometryLayout {
+                geometry_type: GeometryType::Point,
+                promote_to_multi: true,
+                has_z: false,
+                pad_z: false,
+            }
+        );
+
+        let polygon = test_item_with_geometry(
+            "poly",
+            json!({"type": "Polygon", "coordinates": [[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 0.0]]]}),
+            json!({"datetime": "2024-01-01T00:00:00Z"}),
+        );
+        let multipolygon = test_item_with_geometry(
+            "multi",
+            json!({"type": "MultiPolygon", "coordinates": [[[[2.0, 2.0], [3.0, 2.0], [3.0, 3.0], [2.0, 2.0]]]]}),
+            json!({"datetime": "2024-01-01T00:00:00Z"}),
+        );
+        assert_eq!(
+            infer_geometry_layout(&[polygon, multipolygon]),
+            GeometryLayout {
+                geometry_type: GeometryType::MultiPolygon,
+                promote_to_multi: true,
+                has_z: false,
+                pad_z: false,
+            }
+        );
+    }
+
+    #[test]
+    fn fgb_roundtrip_mixed_geometry_types() {
+        use flatgeobuf::{FallibleStreamingIterator, FgbReader, GeometryType};
+        let items = vec![
+            test_item("point", json!({"datetime": "2024-01-01T00:00:00Z"})),
+            test_item_with_geometry(
+                "poly",
+                json!({"type": "Polygon", "coordinates": [[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 0.0]]]}),
+                json!({"datetime": "2024-01-02T00:00:00Z"}),
+            ),
+        ];
+        assert_eq!(
+            infer_geometry_layout(&items),
+            GeometryLayout {
+                geometry_type: GeometryType::Unknown,
+                promote_to_multi: false,
+                has_z: false,
+                pad_z: false,
+            }
+        );
+
+        let mut buf = Vec::new();
+        write_fgb(items, &mut buf).unwrap();
+        let mut cursor = std::io::Cursor::new(&buf);
+        let mut reader = FgbReader::open(&mut cursor).unwrap().select_all().unwrap();
+        assert_eq!(reader.header().geometry_type(), GeometryType::Unknown);
+        assert_eq!(reader.header().features_count(), 2);
+
+        let mut types = Vec::new();
+        while let Some(feature) = reader.next().unwrap() {
+            types.push(feature.geometry().unwrap().type_());
+        }
+        assert!(types.contains(&GeometryType::Point), "{types:?}");
+        assert!(types.contains(&GeometryType::Polygon), "{types:?}");
+    }
+
+    #[test]
+    fn fgb_roundtrip_homogeneous_3d_preserves_z() {
+        use flatgeobuf::{FallibleStreamingIterator, FgbReader, GeometryType};
+        let items = vec![test_item_with_geometry(
+            "vertical",
+            json!({"type": "Point", "coordinates": [1.0, 2.0, 7.5]}),
+            json!({"datetime": "2024-01-01T00:00:00Z"}),
+        )];
+        assert_eq!(
+            infer_geometry_layout(&items),
+            GeometryLayout {
+                geometry_type: GeometryType::Point,
+                promote_to_multi: true,
+                has_z: true,
+                pad_z: false,
+            }
+        );
+
+        let mut buf = Vec::new();
+        write_fgb(items, &mut buf).unwrap();
+        let mut cursor = std::io::Cursor::new(&buf);
+        let mut reader = FgbReader::open(&mut cursor).unwrap().select_all().unwrap();
+        assert!(reader.header().has_z());
+        let feature = reader.next().unwrap().expect("one feature");
+        let z = feature.geometry().unwrap().z().expect("z coordinates");
+        assert_eq!(z.len(), 1);
+        assert_eq!(z.get(0), 7.5);
+    }
+
+    #[test]
+    fn fgb_roundtrip_mixed_dimensions_pads_missing_z() {
+        use flatgeobuf::{FallibleStreamingIterator, FgbReader, GeometryType};
+        use geozero::FeatureProperties;
+        let items = vec![
+            test_item_with_geometry(
+                "flat",
+                json!({"type": "Polygon", "coordinates": [[[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 0.0]]]}),
+                json!({"datetime": "2024-01-01T00:00:00Z"}),
+            ),
+            test_item_with_geometry(
+                "vertical",
+                json!({"type": "Point", "coordinates": [1.0, 2.0, 7.5]}),
+                json!({"datetime": "2024-01-01T00:00:00Z"}),
+            ),
+        ];
+        assert_eq!(
+            infer_geometry_layout(&items),
+            GeometryLayout {
+                geometry_type: GeometryType::Unknown,
+                promote_to_multi: false,
+                has_z: true,
+                pad_z: true,
+            }
+        );
+
+        let mut buf = Vec::new();
+        write_fgb(items, &mut buf).unwrap();
+        let mut cursor = std::io::Cursor::new(&buf);
+        let mut reader = FgbReader::open(&mut cursor).unwrap().select_all().unwrap();
+        assert!(reader.header().has_z());
+        assert_eq!(reader.header().geometry_type(), GeometryType::Unknown);
+
+        let mut seen = std::collections::HashMap::new();
+        while let Some(feature) = reader.next().unwrap() {
+            let id = feature.property::<String>("id").unwrap();
+            let z = feature.geometry().unwrap().z().expect("z coordinates");
+            seen.insert(id, (0..z.len()).map(|i| z.get(i)).collect::<Vec<_>>());
+        }
+        assert_eq!(seen.get("flat"), Some(&vec![0.0, 0.0, 0.0, 0.0]));
+        assert_eq!(seen.get("vertical"), Some(&vec![7.5]));
     }
 
     #[test]

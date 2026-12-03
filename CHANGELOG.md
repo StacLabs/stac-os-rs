@@ -21,7 +21,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `Json` columns), the RFC 3339 `datetime`/`start_datetime`/
   `end_datetime` keys as real `DateTime` columns, and `assets` as a
   `Json` column; property keys colliding with core column names are
-  disambiguated as `properties.<key>`. POST `f=fgb` is the same
+  disambiguated as `properties.<key>`. Geometry layout is inferred
+  across the result set: homogeneous geometry keeps a precise header
+  type, incompatible mixed geometry uses heterogeneous `Unknown`,
+  homogeneous 3D preserves z, and mixed 2D/3D exports pad missing z
+  coordinates to `0.0`. POST `f=fgb` is the same
   `400` as parquet; `EXPORTER_URL` unset or a
   `STAC_ENABLED_FORMATS` exclusion is the not-enabled `400`.
 
