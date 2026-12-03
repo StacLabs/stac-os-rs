@@ -699,6 +699,78 @@ async fn test_search_parquet_redirect() {
 }
 
 #[tokio::test]
+async fn test_search_fgb_redirect() {
+    // `?f=fgb`/`flatgeobuf` redirects like parquet, keyed on the
+    // canonical `fgb` so the sidecar caches per format.
+    let Some((app, _)) = test_app_flags(TestFlags {
+        exporter_url: Some("http://exporter:3001".to_string()),
+        ..Default::default()
+    })
+    .await
+    else {
+        eprintln!("skipping: OpenSearch unreachable");
+        return;
+    };
+    let cat = uniq("it-fgb");
+    let col = uniq("it-fgb-col");
+    call(&app, "POST", "/catalogs", Some(catalog(&cat))).await;
+    call(
+        &app,
+        "POST",
+        &format!("/catalogs/{cat}/collections"),
+        Some(collection(&col)),
+    )
+    .await;
+
+    for path in [
+        format!("/catalogs/{cat}/search?f=fgb"),
+        format!("/collections/{col}/items?f=flatgeobuf"),
+        "/search?f=fgb".to_string(),
+    ] {
+        let (s, headers, _) = call_raw(&app, "GET", &path, None).await;
+        assert_eq!(s, StatusCode::SEE_OTHER, "{path}");
+        let location = headers.get("location").unwrap().to_str().unwrap();
+        let url = url::Url::parse(location).expect(location);
+        assert_eq!(url.path(), "/export");
+        let pairs: std::collections::HashMap<_, _> = url
+            .query_pairs()
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        assert_eq!(pairs["f"], "fgb", "{path}");
+        assert!(pairs["src"].contains("f=ndjson"));
+    }
+
+    // POST `f=fgb` can't be a 303 either.
+    let (s, _) = call(
+        &app,
+        "POST",
+        &format!("/catalogs/{cat}/search"),
+        Some(json!({"f": "fgb"})),
+    )
+    .await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+
+    // ...and the format responds to `STAC_ENABLED_FORMATS` like any
+    // other — disabled by a geojson-only allowlist.
+    let Some((app2, _)) = test_app_flags(TestFlags {
+        enabled_formats: Some(
+            [stac_os_rs::handlers::ItemFormat::GeoJson]
+                .into_iter()
+                .collect(),
+        ),
+        exporter_url: Some("http://exporter:3001".to_string()),
+        ..Default::default()
+    })
+    .await
+    else {
+        return;
+    };
+    let (s, body) = call(&app2, "GET", "/search?f=fgb", None).await;
+    assert_eq!(s, StatusCode::BAD_REQUEST);
+    assert!(body["detail"].as_str().unwrap().contains("not enabled"));
+}
+
+#[tokio::test]
 async fn test_search_bbox_datetime_intersects_ids() {
     let Some(state) = test_state(true).await else {
         eprintln!("skipping: OpenSearch unreachable");

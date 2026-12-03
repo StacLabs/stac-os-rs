@@ -503,7 +503,7 @@ pub async fn list_scoped_items(
 
 /// `items_page` outcome — a normal paginated FeatureCollection, or a
 /// ready-made response for a non-paginated `?f=` (`?f=ndjson` stream,
-/// `?f=parquet` exporter redirect).
+/// materialized-export redirect).
 enum ItemsPage {
     Resp(Response),
     /// The collection, the effective page size (`limit=` the page
@@ -519,10 +519,10 @@ enum ItemsPage {
 /// Shared items-listing pipeline: `?limit=&token=` + the features-binding
 /// filters (`ids`/`query`/`filter`/`bbox`/`datetime`/`q`) -> paginated search.
 /// `scoped_catalog_id` selects scoped vs canonical item link paths.
-/// `src` is the request's path+query — `?f=parquet` replays it (with
+/// `src` is the request's path+query — a materialized `?f=` replays it (with
 /// `f=ndjson`) as the exporter's stream source.
 /// `?f=ndjson` short-circuits to an unpaginated item stream;
-/// `?f=parquet` short-circuits to the exporter redirect.
+/// materialized formats short-circuit to the exporter redirect.
 async fn items_page(
     state: &Arc<AppState>,
     collections: &[String],
@@ -643,8 +643,8 @@ async fn items_page(
             item_sort_clauses(&search.items.sortby).len(),
         )?);
     }
-    if format == ItemFormat::Parquet {
-        return export_redirect(state, src, "parquet").map(ItemsPage::Resp);
+    if let Some(export_name) = format.export_name() {
+        return export_redirect(state, src, export_name).map(ItemsPage::Resp);
     }
     if format == ItemFormat::NdJson {
         return Ok(ItemsPage::Resp(
