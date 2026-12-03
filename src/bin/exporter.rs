@@ -368,15 +368,16 @@ struct FgbRow {
     assets_json: Option<String>,
 }
 
-fn into_rows(items: Vec<stac::Item>) -> Vec<FgbRow> {
+fn into_rows(items: Vec<stac::Item>) -> Result<Vec<FgbRow>, ExportError> {
     items
         .into_iter()
         .map(|item| {
             let geometry = item
                 .geometry
                 .as_ref()
-                .expect("null-geometry items are filtered at ingest");
-            let geometry_json = serde_json::to_string(geometry).unwrap_or_default();
+                .ok_or_else(|| ExportError::Build(format!("item '{}' has no geometry", item.id)))?;
+            let geometry_json = serde_json::to_string(geometry)
+                .map_err(|e| ExportError::Build(format!("item '{}' geometry: {e}", item.id)))?;
             let properties = match serde_json::to_value(&item.properties) {
                 Ok(serde_json::Value::Object(map)) => map,
                 _ => serde_json::Map::new(),
@@ -386,13 +387,13 @@ fn into_rows(items: Vec<stac::Item>) -> Vec<FgbRow> {
             } else {
                 serde_json::to_string(&item.assets).ok()
             };
-            FgbRow {
+            Ok(FgbRow {
                 id: item.id,
                 collection: item.collection,
                 geometry_json,
                 properties,
                 assets_json,
-            }
+            })
         })
         .collect()
 }
@@ -636,7 +637,7 @@ fn pad_geometry_z(value: &mut geojson::GeometryValue) {
 /// input stays 3D, while a mixed 2D/3D set is normalized by padding
 /// missing z coordinates to zero (the same elevation assumption STAC
 /// uses for 3D bbox filtering).
-fn infer_geometry_layout(items: &[stac::Item]) -> GeometryLayout {
+fn infer_geometry_layout(items: &[stac::Item]) -> Result<GeometryLayout, ExportError> {
     use flatgeobuf::GeometryType;
     let mut types = std::collections::BTreeSet::new();
     let mut dimensions = DimensionScan::default();
@@ -644,7 +645,7 @@ fn infer_geometry_layout(items: &[stac::Item]) -> GeometryLayout {
         let geometry = item
             .geometry
             .as_ref()
-            .expect("null-geometry items are filtered at ingest");
+            .ok_or_else(|| ExportError::Build(format!("item '{}' has no geometry", item.id)))?;
         types.insert(promoted_geometry_type(fgb_geometry_type(&geometry.value)));
         scan_geometry_dimensions(&geometry.value, &mut dimensions);
     }
@@ -656,12 +657,12 @@ fn infer_geometry_layout(items: &[stac::Item]) -> GeometryLayout {
     } else {
         (GeometryType::Unknown, false)
     };
-    GeometryLayout {
+    Ok(GeometryLayout {
         geometry_type,
         promote_to_multi,
         has_z: dimensions.vertical,
         pad_z: dimensions.vertical && dimensions.planar,
-    }
+    })
 }
 
 /// Write the row set as a FlatGeobuf dataset, CRS EPSG:4326 — STAC
@@ -676,7 +677,7 @@ fn write_fgb(items: Vec<stac::Item>, out: impl std::io::Write) -> Result<(), Exp
     use geozero::{ColumnValue, PropertyProcessor};
 
     let mut items = items;
-    let layout = infer_geometry_layout(&items);
+    let layout = infer_geometry_layout(&items)?;
     if layout.pad_z {
         for item in &mut items {
             if let Some(geometry) = item.geometry.as_mut() {
@@ -684,7 +685,7 @@ fn write_fgb(items: Vec<stac::Item>, out: impl std::io::Write) -> Result<(), Exp
             }
         }
     }
-    let rows = into_rows(items);
+    let rows = into_rows(items)?;
     let columns = infer_columns(&rows);
     let mut fgb = FgbWriter::create_with_options(
         "items",
@@ -924,7 +925,7 @@ mod tests {
     }
 
     fn infer_col(items: Vec<stac::Item>) -> Vec<(String, flatgeobuf::ColumnType)> {
-        let rows = into_rows(items);
+        let rows = into_rows(items).unwrap();
         infer_columns(&rows)
             .iter()
             .map(|c| (c.name.clone(), c.col_type))
@@ -1041,7 +1042,7 @@ mod tests {
         use flatgeobuf::GeometryType;
         let point = test_item("p", json!({"datetime": "2024-01-01T00:00:00Z"}));
         assert_eq!(
-            infer_geometry_layout(&[point]),
+            infer_geometry_layout(&[point]).unwrap(),
             GeometryLayout {
                 geometry_type: GeometryType::Point,
                 promote_to_multi: true,
@@ -1061,7 +1062,7 @@ mod tests {
             json!({"datetime": "2024-01-01T00:00:00Z"}),
         );
         assert_eq!(
-            infer_geometry_layout(&[polygon, multipolygon]),
+            infer_geometry_layout(&[polygon, multipolygon]).unwrap(),
             GeometryLayout {
                 geometry_type: GeometryType::MultiPolygon,
                 promote_to_multi: true,
@@ -1083,7 +1084,7 @@ mod tests {
             ),
         ];
         assert_eq!(
-            infer_geometry_layout(&items),
+            infer_geometry_layout(&items).unwrap(),
             GeometryLayout {
                 geometry_type: GeometryType::Unknown,
                 promote_to_multi: false,
@@ -1116,7 +1117,7 @@ mod tests {
             json!({"datetime": "2024-01-01T00:00:00Z"}),
         )];
         assert_eq!(
-            infer_geometry_layout(&items),
+            infer_geometry_layout(&items).unwrap(),
             GeometryLayout {
                 geometry_type: GeometryType::Point,
                 promote_to_multi: true,
@@ -1153,7 +1154,7 @@ mod tests {
             ),
         ];
         assert_eq!(
-            infer_geometry_layout(&items),
+            infer_geometry_layout(&items).unwrap(),
             GeometryLayout {
                 geometry_type: GeometryType::Unknown,
                 promote_to_multi: false,
