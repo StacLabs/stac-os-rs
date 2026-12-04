@@ -28,6 +28,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   coordinates to `0.0`. POST `f=fgb` is the same
   `400` as parquet; `EXPORTER_URL` unset or a
   `STAC_ENABLED_FORMATS` exclusion is the not-enabled `400`.
+- `stac-os-exporter` response hardening: `/exports/` files are served
+  `Cache-Control: public, immutable` (content-addressed names can't
+  change bytes) with an explicit `application/vnd.apache.parquet`
+  media type, and `202` answers carry `Retry-After`. Deterministic
+  build failures (empty result, null-geometry items, `EXPORT_MAX_ITEMS`
+  cap) are cached in `{key}.failed` markers and replayed for
+  `EXPORT_FAILED_TTL` seconds (default 300, `0` disables) instead of
+  re-running a doomed build on every poll
 
 ## [0.11.0] - 2026-12-01
 

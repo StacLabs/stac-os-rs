@@ -12,9 +12,12 @@
 //
 // Concurrent `/export` calls for the same `src` dedupe on a
 // `{key}.building` marker: the loser gets `202` + a `Location` back
-// here to poll (which 303s once the file exists). Builds run
-// synchronously — a huge export can outlive a client, but the file
-// still lands in `EXPORT_DIR` so the retry is a cache hit.
+// here to poll (which 303s once the file exists). Deterministic
+// build failures (4xx — empty result, null-geometry, item cap) are
+// cached in a `{key}.failed` marker and replayed for
+// `EXPORT_FAILED_TTL` seconds instead of rebuilding on every poll.
+// Builds run synchronously — a huge export can outlive a client, but
+// the file still lands in `EXPORT_DIR` so the retry is a cache hit.
 
 use axum::{
     extract::{Query, State},
@@ -58,6 +61,11 @@ struct ExporterState {
     /// callers over the limit get the same 202+`Location` poll as an
     /// in-flight export.
     builds: tokio::sync::Semaphore,
+    /// `EXPORT_FAILED_TTL` (default 300 s) — how long a deterministic
+    /// build failure (4xx: `Empty`, `NullGeometry`, `TooLarge`) is
+    /// cached in a `{key}.failed` marker and replayed instead of
+    /// re-running a build that can't succeed.
+    failed_ttl: std::time::Duration,
     client: reqwest::Client,
 }
 
@@ -133,9 +141,11 @@ enum ExportError {
     Build(String),
 }
 
-impl IntoResponse for ExportError {
-    fn into_response(self) -> Response {
-        let (status, detail) = match self {
+impl ExportError {
+    /// HTTP status + client-facing detail (also the `.failed` marker
+    /// payload).
+    fn status_detail(&self) -> (StatusCode, String) {
+        match self {
             ExportError::Upstream(m) => (
                 StatusCode::BAD_GATEWAY,
                 format!("export source fetch failed: {m}"),
@@ -154,11 +164,59 @@ impl IntoResponse for ExportError {
                     "{count} item(s) have geometry:null, which the export formats can't encode — set EXPORT_NULL_GEOMETRY=skip to drop them"
                 ),
             ),
-            ExportError::BadRequest(m) => (StatusCode::BAD_REQUEST, m),
-            ExportError::Build(m) => (StatusCode::INTERNAL_SERVER_ERROR, m),
-        };
+            ExportError::BadRequest(m) => (StatusCode::BAD_REQUEST, m.clone()),
+            ExportError::Build(m) => (StatusCode::INTERNAL_SERVER_ERROR, m.clone()),
+        }
+    }
+
+    /// Client-input (4xx) failures are deterministic — the same `src`
+    /// replays the same error — so they're worth caching in a
+    /// `.failed` marker. `Upstream`/`Build` may be transient
+    /// (unreachable API, full disk) and retry on the next poll.
+    fn deterministic(&self) -> bool {
+        matches!(
+            self,
+            ExportError::TooLarge { .. } | ExportError::Empty | ExportError::NullGeometry { .. }
+        )
+    }
+}
+
+impl IntoResponse for ExportError {
+    fn into_response(self) -> Response {
+        let (status, detail) = self.status_detail();
         (status, Json(json!({ "detail": detail }))).into_response()
     }
+}
+
+/// Replay a cached deterministic failure while its `.failed` marker
+/// is younger than `EXPORT_FAILED_TTL`. Stale or corrupt markers are
+/// removed so the build retries.
+fn read_failed(path: &std::path::Path, ttl: std::time::Duration) -> Option<Response> {
+    let meta = std::fs::metadata(path).ok()?;
+    let fresh = meta
+        .modified()
+        .ok()
+        .and_then(|mtime| mtime.elapsed().ok())
+        .is_some_and(|age| age < ttl);
+    if !fresh {
+        let _ = std::fs::remove_file(path);
+        return None;
+    }
+    let body: serde_json::Value = serde_json::from_slice(&std::fs::read(path).ok()?).ok()?;
+    let status = StatusCode::from_u16(body["status"].as_u64()? as u16).ok()?;
+    let detail = body["detail"].as_str()?;
+    Some((status, Json(json!({ "detail": detail }))).into_response())
+}
+
+/// Persist a deterministic failure so subsequent `/export` calls for
+/// the same key replay it instead of re-running a doomed build.
+fn write_failed(path: &std::path::Path, error: &ExportError) {
+    let (status, detail) = error.status_detail();
+    let _ = std::fs::write(
+        path,
+        serde_json::to_vec(&json!({ "status": status.as_u16(), "detail": detail }))
+            .expect("status/detail serialize"),
+    );
 }
 
 async fn export(
@@ -184,10 +242,16 @@ async fn export(
     let ext = format.extension();
     let dst = state.files_dir.join(format!("{key}.{ext}"));
     let marker = state.export_dir.join(format!("{key}.building"));
+    let failed = state.export_dir.join(format!("{key}.failed"));
     let file_uri = format!("/exports/{key}.{ext}");
 
     if dst.exists() {
         return Ok(Redirect::to(&file_uri).into_response());
+    }
+    // A fresh `.failed` marker replays the deterministic error —
+    // without it every poll would re-run a build that can't succeed.
+    if let Some(cached) = read_failed(&failed, state.failed_ttl) {
+        return Ok(cached);
     }
     let poll = format!(
         "/export?{}",
@@ -228,12 +292,19 @@ async fn export(
 
     let result = build_export(&state, src, &key, format).await;
     let _ = std::fs::remove_file(&marker);
-    if result.is_err() {
-        let _ = std::fs::remove_file(state.export_dir.join(format!("{key}.{ext}.tmp")));
+    match result {
+        Ok(items) => {
+            tracing::info!(key, items, "export built");
+            Ok(Redirect::to(&file_uri).into_response())
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(state.export_dir.join(format!("{key}.{ext}.tmp")));
+            if e.deterministic() && !state.failed_ttl.is_zero() {
+                write_failed(&failed, &e);
+            }
+            Err(e)
+        }
     }
-    let items = result?;
-    tracing::info!(key, items, "export built");
-    Ok(Redirect::to(&file_uri).into_response())
 }
 
 /// Replay `src` against the API, parse the ndjson stream into
@@ -772,6 +843,33 @@ fn write_fgb(items: Vec<stac::Item>, out: impl std::io::Write) -> Result<(), Exp
         .map_err(|e| ExportError::Build(format!("flatgeobuf write: {e}")))
 }
 
+/// `/exports/` response headers: filenames are content-addressed
+/// (`sha256(f|src)`), so a given name can never change bytes —
+/// `immutable` caching is safe. `ServeDir` guesses
+/// `application/octet-stream` for both extensions; set the parquet
+/// media type so clients can dispatch on `Content-Type`.
+async fn export_file_headers(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let parquet = req.uri().path().ends_with(".parquet");
+    let mut resp = next.run(req).await;
+    if resp.status().is_success() {
+        let headers = resp.headers_mut();
+        headers.insert(
+            header::CACHE_CONTROL,
+            header::HeaderValue::from_static("public, immutable"),
+        );
+        if parquet {
+            headers.insert(
+                header::CONTENT_TYPE,
+                header::HeaderValue::from_static("application/vnd.apache.parquet"),
+            );
+        }
+    }
+    resp
+}
+
 async fn healthz() -> StatusCode {
     StatusCode::OK
 }
@@ -805,6 +903,10 @@ async fn main() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(3600);
+    let failed_ttl_secs: u64 = std::env::var("EXPORT_FAILED_TTL")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(300);
     let state = Arc::new(ExporterState {
         api_base_url: std::env::var("API_BASE_URL")
             .unwrap_or_else(|_| "http://localhost:3000".to_string()),
@@ -817,6 +919,7 @@ async fn main() {
             .map(|v| v.to_lowercase() == "skip")
             .unwrap_or(false),
         builds: tokio::sync::Semaphore::new(max_builds),
+        failed_ttl: std::time::Duration::from_secs(failed_ttl_secs),
         // A hung upstream would pin the `.building` marker (and every
         // retry for that key) forever. `connect_timeout` covers the
         // unreachable-API case; the generous request timeout bounds a
@@ -828,14 +931,20 @@ async fn main() {
             .expect("reqwest client"),
     });
 
+    // ServeDir answers Range requests — remote clients (QGIS,
+    // MapLibre) Range-read the materialized file in place. Rooted
+    // at `files/` so `.building`/`.failed` markers and `.tmp` work
+    // files are never HTTP-reachable. Its own sub-router so the
+    // immutable-cache headers apply to files only, never to
+    // `/export`'s 303/202 answers.
+    let exports = Router::new()
+        .nest_service("/exports", ServeDir::new(&files_dir))
+        .layer(axum::middleware::from_fn(export_file_headers));
+
     let app = Router::new()
         .route("/export", get(export))
         .route("/healthz", get(healthz))
-        // ServeDir answers Range requests — remote clients (QGIS,
-        // MapLibre) Range-read the materialized file in place. Rooted
-        // at `files/` so `.building` markers and `.tmp` work files are
-        // never HTTP-reachable.
-        .nest_service("/exports", ServeDir::new(files_dir))
+        .merge(exports)
         .layer(tower_http::cors::CorsLayer::permissive())
         .with_state(state);
 
@@ -853,6 +962,115 @@ async fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "exporter-test-{name}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn write_failed_marker(dir: &std::path::Path, key: &str, status: u16, detail: &str) {
+        std::fs::write(
+            dir.join(format!("{key}.failed")),
+            serde_json::to_vec(&json!({ "status": status, "detail": detail })).unwrap(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn read_failed_replays_fresh_marker() {
+        let dir = temp_dir("read-failed-fresh");
+        let path = dir.join("k.failed");
+        write_failed_marker(&dir, "k", 422, "export produced no items");
+        let resp = read_failed(&path, std::time::Duration::from_secs(300)).unwrap();
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn read_failed_drops_stale_and_corrupt_markers() {
+        let dir = temp_dir("read-failed-stale");
+        let path = dir.join("k.failed");
+        write_failed_marker(&dir, "k", 422, "x");
+        // Zero TTL = instantly stale → no replay, marker removed.
+        assert!(read_failed(&path, std::time::Duration::ZERO).is_none());
+        assert!(!path.exists());
+
+        std::fs::write(&path, b"not json").unwrap();
+        assert!(read_failed(&path, std::time::Duration::from_secs(300)).is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn export_replays_cached_failure_without_upstream() {
+        let dir = temp_dir("export-replays-failed");
+        let files_dir = dir.join("files");
+        std::fs::create_dir_all(&files_dir).unwrap();
+        let state = Arc::new(ExporterState {
+            // Unreachable — a replay proves no build is attempted.
+            api_base_url: "http://127.0.0.1:1".to_string(),
+            export_dir: dir.clone(),
+            files_dir,
+            max_items: None,
+            null_geometry_skip: false,
+            builds: tokio::sync::Semaphore::new(1),
+            failed_ttl: std::time::Duration::from_secs(300),
+            client: reqwest::Client::new(),
+        });
+        let src = "/search?f=ndjson&collections=x";
+        let key = export_key(src, "parquet");
+        write_failed_marker(&dir, &key, 422, "export produced no items");
+
+        let resp = export(
+            State(state),
+            Query(ExportQuery {
+                src: src.to_string(),
+                f: Some("parquet".to_string()),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn exports_files_get_immutable_headers() {
+        let dir = temp_dir("exports-headers");
+        std::fs::write(dir.join("k.parquet"), b"PAR1").unwrap();
+        std::fs::write(dir.join("k.fgb"), b"fgb").unwrap();
+        let app = Router::<()>::new()
+            .nest_service("/exports", ServeDir::new(&dir))
+            .layer(axum::middleware::from_fn(export_file_headers));
+
+        for (file, content_type) in [
+            ("k.parquet", "application/vnd.apache.parquet"),
+            ("k.fgb", "application/octet-stream"),
+        ] {
+            let resp = tower::ServiceExt::oneshot(
+                app.clone(),
+                axum::http::Request::get(format!("/exports/{file}"))
+                    .body(axum::body::Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(resp.status(), StatusCode::OK, "{file}");
+            assert_eq!(resp.headers()[header::CONTENT_TYPE], content_type, "{file}");
+            assert_eq!(
+                resp.headers()[header::CACHE_CONTROL],
+                "public, immutable",
+                "{file}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn export_key_is_stable_and_format_aware() {
