@@ -319,11 +319,16 @@ fn read_failed(path: &std::path::Path, ttl: std::time::Duration) -> Option<Respo
 /// the same key replay it instead of re-running a doomed build.
 fn write_failed(path: &std::path::Path, error: &ExportError) {
     let (status, detail) = error.status_detail();
-    let _ = std::fs::write(
-        path,
-        serde_json::to_vec(&json!({ "status": status.as_u16(), "detail": detail }))
-            .expect("status/detail serialize"),
-    );
+    let Ok(body) = serde_json::to_vec(&json!({ "status": status.as_u16(), "detail": detail }))
+    else {
+        return;
+    };
+    // tmp + rename — a partially-written marker would replay as
+    // corrupt (harmless, but it forfeits the failure cache).
+    let tmp = path.with_extension("failed.tmp");
+    if std::fs::write(&tmp, body).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
 }
 
 async fn export(
@@ -441,7 +446,17 @@ async fn build_export(
         .map_err(|e| ExportError::Upstream(e.to_string()))?;
     let status = resp.status();
     if !status.is_success() {
-        let body = resp.text().await.unwrap_or_default();
+        // Bound the error snippet — a proxy in front of the API could
+        // answer with an unbounded HTML error page.
+        let mut body = Vec::new();
+        let mut resp = resp;
+        while body.len() < 4096 {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => body.extend_from_slice(&chunk),
+                _ => break,
+            }
+        }
+        let body = String::from_utf8_lossy(&body);
         return Err(ExportError::Upstream(format!("{status} from src: {body}")));
     }
 
@@ -490,6 +505,8 @@ async fn build_export(
         }
         file.sync_all()
             .map_err(|e| ExportError::Build(format!("sync tmp: {e}")))?;
+        // tmp and dst share the EXPORT_DIR tree — same filesystem, so
+        // rename stays atomic (mounting `files/` elsewhere → EXDEV).
         std::fs::rename(&tmp, &dst).map_err(|e| ExportError::Build(format!("rename: {e}")))
     })
     .await
@@ -614,6 +631,8 @@ fn combine(a: Merge, b: Merge) -> Merge {
 
 /// The FGB type a merged property key becomes — the three RFC 3339
 /// datetime keys of STAC common metadata get real DateTime columns.
+/// Malformed timestamps can't reach here: all three are typed
+/// `Datetime` fields on `stac::Item`, so `push_line` rejects them.
 fn property_col_type(key: &str, merged: Merge) -> flatgeobuf::ColumnType {
     use flatgeobuf::ColumnType;
     match merged {
@@ -777,35 +796,48 @@ fn scan_geometry_dimensions(value: &geojson::GeometryValue, scan: &mut Dimension
     }
 }
 
-fn pad_position_z(position: &mut geojson::Position) {
-    if position.len() == 2 {
+/// Normalize a position for an XYZ dataset: a 2-element position in
+/// a mixed 2D/3D set (`pad`) gains z=0.0; a >3-element position
+/// (a GeoJSON m coordinate) is truncated — FGB XYZ has no m slot.
+fn normalize_position_z(position: &mut geojson::Position, pad: bool) {
+    let len = position.len();
+    if (pad && len == 2) || len > 3 {
         let mut coordinates = position.as_slice().to_vec();
-        coordinates.push(0.0);
+        if len == 2 {
+            coordinates.push(0.0);
+        } else {
+            coordinates.truncate(3);
+        }
         *position = geojson::Position::from(coordinates);
     }
 }
 
-fn pad_geometry_z(value: &mut geojson::GeometryValue) {
+fn normalize_geometry_z(value: &mut geojson::GeometryValue, pad: bool) {
     match value {
-        geojson::GeometryValue::Point { coordinates } => pad_position_z(coordinates),
+        geojson::GeometryValue::Point { coordinates } => normalize_position_z(coordinates, pad),
         geojson::GeometryValue::MultiPoint { coordinates }
         | geojson::GeometryValue::LineString { coordinates } => {
-            coordinates.iter_mut().for_each(pad_position_z);
+            coordinates
+                .iter_mut()
+                .for_each(|p| normalize_position_z(p, pad));
         }
         geojson::GeometryValue::MultiLineString { coordinates }
         | geojson::GeometryValue::Polygon { coordinates } => {
-            coordinates.iter_mut().flatten().for_each(pad_position_z);
+            coordinates
+                .iter_mut()
+                .flatten()
+                .for_each(|p| normalize_position_z(p, pad));
         }
         geojson::GeometryValue::MultiPolygon { coordinates } => {
             coordinates
                 .iter_mut()
                 .flatten()
                 .flatten()
-                .for_each(pad_position_z);
+                .for_each(|p| normalize_position_z(p, pad));
         }
         geojson::GeometryValue::GeometryCollection { geometries } => {
             for geometry in geometries {
-                pad_geometry_z(&mut geometry.value);
+                normalize_geometry_z(&mut geometry.value, pad);
             }
         }
     }
@@ -831,14 +863,18 @@ fn infer_geometry_layout(items: &[stac::Item]) -> Result<GeometryLayout, ExportE
         types.insert(promoted_geometry_type(fgb_geometry_type(&geometry.value)));
         scan_geometry_dimensions(&geometry.value, &mut dimensions);
     }
-    let (geometry_type, promote_to_multi) = if types.len() == 1 {
-        (
-            types.into_iter().next().unwrap_or(GeometryType::Unknown),
-            true,
-        )
+    let geometry_type = if types.len() == 1 {
+        types.into_iter().next().unwrap_or(GeometryType::Unknown)
     } else {
-        (GeometryType::Unknown, false)
+        GeometryType::Unknown
     };
+    // geozero's `promote_to_multi` only promotes LineString/Polygon
+    // singles — the flag only matters when the header is one of those
+    // promoted multi types (it is inert for e.g. Point).
+    let promote_to_multi = matches!(
+        geometry_type,
+        GeometryType::MultiLineString | GeometryType::MultiPolygon
+    );
     Ok(GeometryLayout {
         geometry_type,
         promote_to_multi,
@@ -860,10 +896,10 @@ fn write_fgb(items: Vec<stac::Item>, out: impl std::io::Write) -> Result<(), Exp
 
     let mut items = items;
     let layout = infer_geometry_layout(&items)?;
-    if layout.pad_z {
+    if layout.has_z {
         for item in &mut items {
             if let Some(geometry) = item.geometry.as_mut() {
-                pad_geometry_z(&mut geometry.value);
+                normalize_geometry_z(&mut geometry.value, layout.pad_z);
             }
         }
     }
@@ -957,13 +993,18 @@ fn write_fgb(items: Vec<stac::Item>, out: impl std::io::Write) -> Result<(), Exp
 /// `/exports/` response headers: filenames are content-addressed
 /// (`sha256(f|src)`), so a given name can never change bytes —
 /// `immutable` caching is safe. `ServeDir` guesses
-/// `application/octet-stream` for both extensions; set the parquet
-/// media type so clients can dispatch on `Content-Type`.
+/// `application/octet-stream` for both extensions; set real media
+/// types so clients can dispatch on `Content-Type` (`flatgeobuf` is
+/// unregistered with IANA but the conventional spelling).
 async fn export_file_headers(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    let parquet = req.uri().path().ends_with(".parquet");
+    let content_type = match req.uri().path().rsplit('.').next() {
+        Some("parquet") => Some("application/vnd.apache.parquet"),
+        Some("fgb") => Some("application/flatgeobuf"),
+        _ => None,
+    };
     let mut resp = next.run(req).await;
     if resp.status().is_success() {
         let headers = resp.headers_mut();
@@ -971,10 +1012,10 @@ async fn export_file_headers(
             header::CACHE_CONTROL,
             header::HeaderValue::from_static("public, immutable"),
         );
-        if parquet {
+        if let Some(content_type) = content_type {
             headers.insert(
                 header::CONTENT_TYPE,
-                header::HeaderValue::from_static("application/vnd.apache.parquet"),
+                header::HeaderValue::from_static(content_type),
             );
         }
     }
@@ -1185,7 +1226,7 @@ mod tests {
 
         for (file, content_type) in [
             ("k.parquet", "application/vnd.apache.parquet"),
-            ("k.fgb", "application/octet-stream"),
+            ("k.fgb", "application/flatgeobuf"),
         ] {
             let resp = tower::ServiceExt::oneshot(
                 app.clone(),
@@ -1480,7 +1521,9 @@ mod tests {
             infer_geometry_layout(&[point]).unwrap(),
             GeometryLayout {
                 geometry_type: GeometryType::Point,
-                promote_to_multi: true,
+                // A Point header never exercises geozero's promotion
+                // (it only applies to LineString/Polygon singles).
+                promote_to_multi: false,
                 has_z: false,
                 pad_z: false,
             }
@@ -1555,7 +1598,7 @@ mod tests {
             infer_geometry_layout(&items).unwrap(),
             GeometryLayout {
                 geometry_type: GeometryType::Point,
-                promote_to_multi: true,
+                promote_to_multi: false,
                 has_z: true,
                 pad_z: false,
             }
@@ -1570,6 +1613,45 @@ mod tests {
         let z = feature.geometry().unwrap().z().expect("z coordinates");
         assert_eq!(z.len(), 1);
         assert_eq!(z.get(0), 7.5);
+    }
+
+    #[test]
+    fn fgb_positions_over_3d_drop_m_coordinate() {
+        use flatgeobuf::{FallibleStreamingIterator, FgbReader};
+        let items = vec![test_item_with_geometry(
+            "m",
+            // A GeoJSON [x, y, z, m] position — FGB XYZ has no m slot.
+            json!({"type": "Point", "coordinates": [1.0, 2.0, 7.5, 42.0]}),
+            json!({"datetime": "2024-01-01T00:00:00Z"}),
+        )];
+        let layout = infer_geometry_layout(&items).unwrap();
+        assert!(layout.has_z && !layout.pad_z);
+
+        let mut buf = Vec::new();
+        write_fgb(items, &mut buf).unwrap();
+        let mut cursor = std::io::Cursor::new(&buf);
+        let mut reader = FgbReader::open(&mut cursor).unwrap().select_all().unwrap();
+        assert!(reader.header().has_z());
+        let feature = reader.next().unwrap().expect("one feature");
+        let z = feature.geometry().unwrap().z().expect("z coordinates");
+        assert_eq!(z.len(), 1);
+        assert_eq!(z.get(0), 7.5);
+    }
+
+    #[test]
+    fn fgb_datetime_columns_are_typed() {
+        use flatgeobuf::ColumnType;
+        // All three common-metadata datetime keys land as DateTime —
+        // `stac::Item` deserialization already rejected any malformed
+        // timestamp, so the values are guaranteed RFC 3339.
+        let cols = infer_col(vec![test_item(
+            "a",
+            json!({"datetime": "2024-01-01T00:00:00Z", "start_datetime": "2024-01-01T00:00:00Z", "end_datetime": "2024-01-02T00:00:00Z"}),
+        )]);
+        let get = |name: &str| cols.iter().find(|(n, _)| n == name).map(|(_, t)| *t);
+        assert_eq!(get("datetime"), Some(ColumnType::DateTime));
+        assert_eq!(get("start_datetime"), Some(ColumnType::DateTime));
+        assert_eq!(get("end_datetime"), Some(ColumnType::DateTime));
     }
 
     #[test]
