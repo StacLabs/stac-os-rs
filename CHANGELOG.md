@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-04
+
 ### Fixed
 
 - `stac-os-exporter`: `.fgb` files are now served with the
@@ -683,7 +685,8 @@ implementing the core spec plus the multi-tenant-catalogs extension.
 - ~150 Rust tests (incl. a port of upstream's `test_catalogs.py`) and a
   vendored sfeos API suite under `tests/upstream/` running over HTTP
 
-[Unreleased]: https://github.com/StacLabs/stac-os-rs/compare/v0.12.0...main
+[Unreleased]: https://github.com/StacLabs/stac-os-rs/compare/v0.12.1...main
+[0.12.1]: https://github.com/StacLabs/stac-os-rs/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/StacLabs/stac-os-rs/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/StacLabs/stac-os-rs/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/StacLabs/stac-os-rs/compare/v0.9.0...v0.10.0
