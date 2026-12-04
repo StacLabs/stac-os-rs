@@ -685,13 +685,14 @@ pub(crate) fn features_from_hits(
 /// `?f=` output format (OGC Features convention): GeoJSON
 /// FeatureCollection by default, newline-delimited items for
 /// unpaginated dumps (`ndjson`/`geojsonseq`), or a materialized
-/// GeoParquet export built by the `stac-os-exporter` sidecar
-/// (`parquet`/`geoparquet`).
+/// export built by the `stac-os-exporter` sidecar
+/// (`parquet`/`geoparquet`, `fgb`/`flatgeobuf`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ItemFormat {
     GeoJson,
     NdJson,
     Parquet,
+    FlatGeobuf,
 }
 
 impl ItemFormat {
@@ -701,7 +702,19 @@ impl ItemFormat {
             "geojson" | "json" => Some(Self::GeoJson),
             "ndjson" | "geojsonseq" => Some(Self::NdJson),
             "parquet" | "geoparquet" => Some(Self::Parquet),
+            "fgb" | "flatgeobuf" => Some(Self::FlatGeobuf),
             _ => None,
+        }
+    }
+
+    /// Canonical exporter format name for materialized formats — the
+    /// `f` the sidecar's `/export` job is keyed on. `None` for wire
+    /// formats the API serves itself.
+    pub fn export_name(self) -> Option<&'static str> {
+        match self {
+            Self::Parquet => Some("parquet"),
+            Self::FlatGeobuf => Some("fgb"),
+            Self::GeoJson | Self::NdJson => None,
         }
     }
 }
@@ -709,9 +722,14 @@ impl ItemFormat {
 /// Every implemented `?f=` value — the `AppState.enabled_formats`
 /// default when `STAC_ENABLED_FORMATS` is unset.
 pub fn all_item_formats() -> HashSet<ItemFormat> {
-    [ItemFormat::GeoJson, ItemFormat::NdJson, ItemFormat::Parquet]
-        .into_iter()
-        .collect()
+    [
+        ItemFormat::GeoJson,
+        ItemFormat::NdJson,
+        ItemFormat::Parquet,
+        ItemFormat::FlatGeobuf,
+    ]
+    .into_iter()
+    .collect()
 }
 
 pub(crate) fn item_format(
@@ -732,8 +750,8 @@ pub(crate) fn item_format(
     Ok(fmt)
 }
 
-/// `?f=parquet` answer: `303 See Other` to the exporter sidecar's
-/// `/export` job endpoint. `path_and_query` is this API's own
+/// Materialized-format answer: `303 See Other` to the exporter
+/// sidecar's `/export` job endpoint. `path_and_query` is this API's own
 /// request URI — `f` is rewritten to `ndjson` so the exporter can
 /// replay it against `API_BASE_URL` and stream the same result set
 /// it materializes. No `EXPORTER_URL` configured = the format is
@@ -1836,6 +1854,18 @@ mod tests {
             item_format(Some("geoparquet"), &all).unwrap(),
             ItemFormat::Parquet
         );
+        assert_eq!(
+            item_format(Some("fgb"), &all).unwrap(),
+            ItemFormat::FlatGeobuf
+        );
+        assert_eq!(
+            item_format(Some("flatgeobuf"), &all).unwrap(),
+            ItemFormat::FlatGeobuf
+        );
+        assert_eq!(ItemFormat::Parquet.export_name(), Some("parquet"));
+        assert_eq!(ItemFormat::FlatGeobuf.export_name(), Some("fgb"));
+        assert_eq!(ItemFormat::GeoJson.export_name(), None);
+        assert_eq!(ItemFormat::NdJson.export_name(), None);
         assert!(item_format(Some("xml"), &all).is_err());
 
         // `STAC_ENABLED_FORMATS=geojson`: `?f=ndjson` is a known-but-

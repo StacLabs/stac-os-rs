@@ -9,10 +9,17 @@ path = "src/bin/exporter.rs"
 required-features = ["exporter"]
 
 [features]
-# `stac-os-exporter` sidecar — materialized `?f=` exports (parquet
-# today, flatgeobuf later). Keeps the arrow/parquet dep tree out of
-# the API binary: build with `--features exporter --bin stac-os-exporter`.
-exporter = ["stac/geoparquet", "tower-http/fs", "reqwest/stream", "dep:sha2"]
+# `stac-os-exporter` sidecar — materialized `?f=` exports (parquet,
+# flatgeobuf). Keeps the arrow/parquet/flatbuffers dep tree out of the
+# API binary: build with `--features exporter --bin stac-os-exporter`.
+exporter = [
+    "stac/geoparquet",
+    "tower-http/fs",
+    "reqwest/stream",
+    "dep:sha2",
+    "dep:flatgeobuf",
+    "dep:geozero",
+]
 
 [dependencies]
 # Web Framework & Tokio Runtime
@@ -20,6 +27,13 @@ axum = "0.8"
 tokio = { version = "1.0", features = ["full"] }
 tower-http = { version = "0.7", features = ["compression-br", "compression-gzip", "cors", "trace"] }
 sha2 = { version = "0.10", optional = true }
+# flatgeobuf pinned exactly: 6.1.0 is a days-old release — revisit
+# once it's baked (7.0.0's breaking changes are all in the `http`
+# feature we don't enable). The exporter is the only consumer.
+flatgeobuf = { version = "=6.1.0", optional = true, default-features = false }
+# Same 0.15.x series flatgeobuf 6.1.0 builds against — cargo unifies
+# them into one crate instance, which the trait impls require.
+geozero = { version = "0.15.1", optional = true, default-features = false, features = ["with-geojson"] }
 
 # Data Modeling & Serialization
 serde = { version = "1.0", features = ["derive"] }

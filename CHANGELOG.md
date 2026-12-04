@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `?f=fgb` (alias `flatgeobuf`) on every item-search and
+  items-listing route (GET only, like `?f=parquet`): the
+  `stac-os-exporter` sidecar materializes the result set as a
+  FlatGeobuf file — EPSG:4326 with the default Hilbert-packed spatial
+  index, so remote clients (QGIS, GDAL) bbox-read it in place over
+  HTTP `Range`. The column schema is inferred across the whole result
+  set: `id`/`collection` string columns, one typed column per
+  `properties.*` key (ints+floats promoting to `Double`, nested
+  objects/arrays and cross-kind conflicts degrading to JSON-text
+  `Json` columns), the RFC 3339 `datetime`/`start_datetime`/
+  `end_datetime` keys as real `DateTime` columns, and `assets` as a
+  `Json` column; property keys colliding with core column names are
+  disambiguated as `properties.<key>`. Geometry layout is inferred
+  across the result set: homogeneous geometry keeps a precise header
+  type, incompatible mixed geometry uses heterogeneous `Unknown`,
+  homogeneous 3D preserves z, and mixed 2D/3D exports pad missing z
+  coordinates to `0.0`. POST `f=fgb` is the same
+  `400` as parquet; `EXPORTER_URL` unset or a
+  `STAC_ENABLED_FORMATS` exclusion is the not-enabled `400`.
+
 ## [0.11.0] - 2026-12-01
 
 ### Added

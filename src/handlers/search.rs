@@ -301,7 +301,7 @@ async fn run_scoped_search(
     // `?f=ndjson` streams the full unpaginated result — even an empty
     // scope returns an (empty) ndjson body rather than a
     // FeatureCollection.
-    if format == ItemFormat::Parquet {
+    if let Some(export_name) = format.export_name() {
         // Materialized export: the exporter replays this request with
         // `f=ndjson` — a GET URI is the whole job spec, so a POST
         // (whose body a 303 can't carry) is a 400.
@@ -309,12 +309,11 @@ async fn run_scoped_search(
             Some((u, true)) => export_redirect(
                 state,
                 u.path_and_query().map(|pq| pq.as_str()).unwrap_or(u.path()),
-                "parquet",
+                export_name,
             ),
-            _ => Err(ApiError::BadRequest(
-                "`f=parquet` exports require a GET request — use the equivalent GET search URL"
-                    .to_string(),
-            )),
+            _ => Err(ApiError::BadRequest(format!(
+                "`f={export_name}` exports require a GET request — use the equivalent GET search URL"
+            ))),
         };
     }
     if format == ItemFormat::NdJson {
@@ -597,7 +596,7 @@ pub async fn scoped_search_post(
         ("filter" = Option<String>, Query, description = "CQL2 filter (text or JSON-encoded)"),
         ("filter-lang" = Option<String>, Query, description = "Filter language: cql2-text or cql2-json"),
         ("filter-crs" = Option<String>, Query, description = "CRS for filter geometries"),
-        ("f" = Option<String>, Query, description = "Output format: geojson FeatureCollection (default), ndjson item stream, or parquet export")
+        ("f" = Option<String>, Query, description = "Output format: geojson FeatureCollection (default), ndjson item stream, or materialized export (parquet, fgb)")
     ),
     responses(
         (status = 200, description = "Successful response"),
@@ -660,7 +659,7 @@ pub async fn catalogs_search_post(
         ("filter" = Option<String>, Query, description = "CQL2 filter (text or JSON-encoded)"),
         ("filter-lang" = Option<String>, Query, description = "Filter language: cql2-text or cql2-json"),
         ("filter-crs" = Option<String>, Query, description = "CRS for filter geometries"),
-        ("f" = Option<String>, Query, description = "Output format: geojson FeatureCollection (default), ndjson item stream, or parquet export")
+        ("f" = Option<String>, Query, description = "Output format: geojson FeatureCollection (default), ndjson item stream, or materialized export (parquet, fgb)")
     ),
     responses(
         (status = 200, description = "Successful response"),
@@ -700,7 +699,7 @@ pub async fn catalogs_search_get(
         ("filter" = Option<String>, Query, description = "CQL2 filter (text or JSON-encoded)"),
         ("filter-lang" = Option<String>, Query, description = "Filter language: cql2-text or cql2-json"),
         ("filter-crs" = Option<String>, Query, description = "CRS for filter geometries"),
-        ("f" = Option<String>, Query, description = "Output format: geojson FeatureCollection (default), ndjson item stream, or parquet export")
+        ("f" = Option<String>, Query, description = "Output format: geojson FeatureCollection (default), ndjson item stream, or materialized export (parquet, fgb)")
     ),
     responses(
         (status = 200, description = "Successful response"),
