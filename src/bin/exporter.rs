@@ -6,7 +6,9 @@
 // replays `src` (an API path+query whose `f` was rewritten to
 // `ndjson`) against `API_BASE_URL`, parses each newline-delimited
 // STAC Item, and writes stac-geoparquet / flatgeobuf to
-// `EXPORT_DIR/{sha256(f|src)}.{ext}`. Finished files are served under
+// `EXPORT_DIR/{sha256(f|canonical src)}.{ext}` — `src` is
+// canonicalized first (see `canonical_src`) so equivalent spellings
+// of one query build exactly one export. Finished files are served under
 // `/exports/` with HTTP `Range` support. `src` is a path+query only —
 // never a full URL — so this can't be turned into an open proxy.
 //
@@ -66,6 +68,10 @@ struct ExporterState {
     /// cached in a `{key}.failed` marker and replayed instead of
     /// re-running a build that can't succeed.
     failed_ttl: std::time::Duration,
+    /// `EXPORT_FILE_TTL` (seconds, unset = keep forever) — a
+    /// background sweep deletes finished files and `.failed` markers
+    /// older than this. `EXPORT_DIR` otherwise grows without bound.
+    file_ttl: Option<std::time::Duration>,
     client: reqwest::Client,
 }
 
@@ -120,6 +126,70 @@ fn export_key(src: &str, f: &str) -> String {
     hasher.update(b"|");
     hasher.update(src.as_bytes());
     format!("{:x}", hasher.finalize())
+}
+
+/// Normalize a `src` path+query so requests that produce the same
+/// ndjson replay hash to one export: params are decoded and
+/// re-encoded canonically, sorted by (key, value); `limit` is
+/// dropped (the ndjson stream ignores it); `f` is forced to `ndjson`
+/// (the only replay the sidecar understands — `f=geojson` in a
+/// hand-rolled `src` previously failed the build); `collections`,
+/// `ids`, and `fields` comma-lists are order-insensitive and sorted;
+/// `bbox` number spellings normalize (`10.0`/`1e2`/`10` hash alike).
+/// Order-sensitive params (`sortby`, `bbox` part order, `token`) are
+/// left alone — they change the output. Structured params whose
+/// semantics live inside a single value (`filter`, `query`,
+/// `intersects`, `datetime`, `q`) stay byte-exact.
+fn canonical_src(src: &str) -> String {
+    let (path, query) = src.split_once('?').unwrap_or((src, ""));
+    let mut pairs: Vec<(String, String)> = url::form_urlencoded::parse(query.as_bytes())
+        .filter(|(k, _)| k != "limit")
+        .map(|(k, v)| {
+            let key = k.into_owned();
+            let value = match key.as_str() {
+                // Order-insensitive comma lists — set semantics.
+                "collections" | "ids" | "fields" => {
+                    let mut parts: Vec<&str> = v.split(',').collect();
+                    parts.sort_unstable();
+                    parts.join(",")
+                }
+                "bbox" => v
+                    .split(',')
+                    .map(canonical_number)
+                    .collect::<Vec<_>>()
+                    .join(","),
+                // The replay only understands ndjson — normalize so
+                // `/export?src=...f=parquet` (or a missing f) can't
+                // poison the build with a FeatureCollection body.
+                "f" => "ndjson".to_string(),
+                _ => v.into_owned(),
+            };
+            (key, value)
+        })
+        .collect();
+    if !pairs.iter().any(|(k, _)| k == "f") {
+        pairs.push(("f".to_string(), "ndjson".to_string()));
+    }
+    pairs.sort();
+    format!(
+        "{path}?{}",
+        url::form_urlencoded::Serializer::new(String::new())
+            .extend_pairs(pairs)
+            .finish()
+    )
+}
+
+/// Canonical numeric spelling for one `bbox` component: `10.0`,
+/// `1e2`, `-0.0`, and `10` all mean the same ordinate. Non-numeric
+/// input passes through untouched.
+fn canonical_number(s: &str) -> String {
+    match s.parse::<f64>() {
+        Ok(f) if f.fract() == 0.0 && f >= i64::MIN as f64 && f <= i64::MAX as f64 => {
+            (f as i64).to_string()
+        }
+        Ok(f) => f.to_string(),
+        Err(_) => s.to_string(),
+    }
 }
 
 #[derive(Debug)]
@@ -188,6 +258,43 @@ impl IntoResponse for ExportError {
     }
 }
 
+/// Delete finished exports and `.failed` markers older than the file
+/// TTL. `.building` markers and `.tmp` work files are untouched —
+/// they belong to in-flight builds (a build outliving the TTL is a
+/// misconfiguration, not a reason to break its marker).
+fn sweep_expired(
+    export_dir: &std::path::Path,
+    files_dir: &std::path::Path,
+    ttl: std::time::Duration,
+) {
+    let expired = |path: &std::path::Path| {
+        std::fs::metadata(path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > ttl)
+    };
+    if let Ok(entries) = std::fs::read_dir(files_dir) {
+        for entry in entries.flatten() {
+            if expired(&entry.path()) {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+    if let Ok(entries) = std::fs::read_dir(export_dir) {
+        for entry in entries.flatten() {
+            if entry
+                .file_name()
+                .to_str()
+                .is_some_and(|n| n.ends_with(".failed"))
+                && expired(&entry.path())
+            {
+                let _ = std::fs::remove_file(entry.path());
+            }
+        }
+    }
+}
+
 /// Replay a cached deterministic failure while its `.failed` marker
 /// is younger than `EXPORT_FAILED_TTL`. Stale or corrupt markers are
 /// removed so the build retries.
@@ -238,7 +345,11 @@ async fn export(
         ));
     }
 
-    let key = export_key(src, format.canonical());
+    // Canonicalize once — it becomes both the cache key input and
+    // the replayed src, so equivalent spellings of one query build
+    // exactly one export.
+    let src = canonical_src(src);
+    let key = export_key(&src, format.canonical());
     let ext = format.extension();
     let dst = state.files_dir.join(format!("{key}.{ext}"));
     let marker = state.export_dir.join(format!("{key}.building"));
@@ -256,7 +367,7 @@ async fn export(
     let poll = format!(
         "/export?{}",
         url::form_urlencoded::Serializer::new(String::new())
-            .extend_pairs([("src", src), ("f", format.canonical())])
+            .extend_pairs([("src", src.as_str()), ("f", format.canonical())])
             .finish()
     );
     let queued = |status: &str| {
@@ -290,7 +401,7 @@ async fn export(
         }
     };
 
-    let result = build_export(&state, src, &key, format).await;
+    let result = build_export(&state, &src, &key, format).await;
     let _ = std::fs::remove_file(&marker);
     match result {
         Ok(items) => {
@@ -907,6 +1018,9 @@ async fn main() {
         .ok()
         .and_then(|v| v.parse().ok())
         .unwrap_or(300);
+    let file_ttl_secs: Option<u64> = std::env::var("EXPORT_FILE_TTL")
+        .ok()
+        .and_then(|v| v.parse().ok());
     let state = Arc::new(ExporterState {
         api_base_url: std::env::var("API_BASE_URL")
             .unwrap_or_else(|_| "http://localhost:3000".to_string()),
@@ -920,6 +1034,7 @@ async fn main() {
             .unwrap_or(false),
         builds: tokio::sync::Semaphore::new(max_builds),
         failed_ttl: std::time::Duration::from_secs(failed_ttl_secs),
+        file_ttl: file_ttl_secs.map(std::time::Duration::from_secs),
         // A hung upstream would pin the `.building` marker (and every
         // retry for that key) forever. `connect_timeout` covers the
         // unreachable-API case; the generous request timeout bounds a
@@ -930,6 +1045,24 @@ async fn main() {
             .build()
             .expect("reqwest client"),
     });
+
+    // File retention: sweep exports + `.failed` markers older than
+    // the TTL once a minute. Unset = keep forever.
+    if let Some(ttl) = state.file_ttl {
+        let state = state.clone();
+        tokio::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(60));
+            loop {
+                tick.tick().await;
+                let export_dir = state.export_dir.clone();
+                let files_dir = state.files_dir.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    sweep_expired(&export_dir, &files_dir, ttl);
+                })
+                .await;
+            }
+        });
+    }
 
     // ServeDir answers Range requests — remote clients (QGIS,
     // MapLibre) Range-read the materialized file in place. Rooted
@@ -1021,10 +1154,11 @@ mod tests {
             null_geometry_skip: false,
             builds: tokio::sync::Semaphore::new(1),
             failed_ttl: std::time::Duration::from_secs(300),
+            file_ttl: None,
             client: reqwest::Client::new(),
         });
         let src = "/search?f=ndjson&collections=x";
-        let key = export_key(src, "parquet");
+        let key = export_key(&canonical_src(src), "parquet");
         write_failed_marker(&dir, &key, 422, "export produced no items");
 
         let resp = export(
@@ -1069,6 +1203,89 @@ mod tests {
                 "{file}"
             );
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn canonical_src_dedupes_equivalent_queries() {
+        // Param order and comma-list order don't change the replay.
+        assert_eq!(
+            canonical_src("/search?collections=a,b&bbox=1,2,3,4"),
+            canonical_src("/search?bbox=1,2,3,4&collections=a,b"),
+        );
+        assert_eq!(
+            canonical_src("/search?collections=a,b"),
+            canonical_src("/search?collections=b,a"),
+        );
+        assert_eq!(
+            canonical_src("/search?collections=a&collections=b"),
+            canonical_src("/search?collections=b&collections=a"),
+        );
+        // `limit` is ignored by the ndjson stream → dropped.
+        assert_eq!(
+            canonical_src("/search?collections=a&limit=10"),
+            canonical_src("/search?collections=a"),
+        );
+        // `f` is always ndjson in the replay.
+        assert_eq!(
+            canonical_src("/search?collections=a"),
+            canonical_src("/search?collections=a&f=parquet"),
+        );
+        // bbox number spellings.
+        assert_eq!(
+            canonical_src("/search?bbox=1.0,2.50,3e0,4"),
+            canonical_src("/search?bbox=1,2.5,3,4"),
+        );
+        // `+` and `%20` decode to the same space.
+        assert_eq!(
+            canonical_src("/search?q=a+b"),
+            canonical_src("/search?q=a%20b"),
+        );
+    }
+
+    #[test]
+    fn canonical_src_preserves_output_changing_input() {
+        // `sortby` order is precedence — never normalized away.
+        assert_ne!(
+            canonical_src("/search?sortby=-datetime,id"),
+            canonical_src("/search?sortby=id,-datetime"),
+        );
+        // `bbox` part order is positional.
+        assert_ne!(
+            canonical_src("/search?bbox=1,2,3,4"),
+            canonical_src("/search?bbox=4,3,2,1"),
+        );
+        // `token` moves the dump start position — different output.
+        assert_ne!(
+            canonical_src("/search?token=abc"),
+            canonical_src("/search?token=xyz"),
+        );
+        // Path matters.
+        assert_ne!(
+            canonical_src("/search?collections=a"),
+            canonical_src("/collections/a/items"),
+        );
+    }
+
+    #[test]
+    fn sweep_expired_removes_old_files_and_failed_markers() {
+        let dir = temp_dir("sweep");
+        let files_dir = dir.join("files");
+        std::fs::create_dir_all(&files_dir).unwrap();
+        std::fs::write(files_dir.join("old.parquet"), b"x").unwrap();
+        std::fs::write(dir.join("old.failed"), b"{}").unwrap();
+        std::fs::write(dir.join("live.building"), b"").unwrap();
+
+        // Everything is younger than a 300 s TTL — nothing removed.
+        sweep_expired(&dir, &files_dir, std::time::Duration::from_secs(300));
+        assert!(files_dir.join("old.parquet").exists());
+        assert!(dir.join("old.failed").exists());
+
+        // ~zero TTL — file and .failed swept; in-flight .building untouched.
+        sweep_expired(&dir, &files_dir, std::time::Duration::from_nanos(1));
+        assert!(!files_dir.join("old.parquet").exists());
+        assert!(!dir.join("old.failed").exists());
+        assert!(dir.join("live.building").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

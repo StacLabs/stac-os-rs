@@ -37,6 +37,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `EXPORT_FAILED_TTL` seconds (default 300, `0` disables) instead of
   re-running a doomed build on every poll
 
+### Changed
+
+- `stac-os-exporter` cache keys are now computed over a canonicalized
+  `src` (query params sorted; `limit` dropped — the ndjson replay
+  ignores it; `collections`/`ids`/`fields` comma-lists and `bbox`
+  numeric spellings normalized; `f` forced to `ndjson`), so
+  equivalent spellings of one query dedupe to a single export.
+  **Existing cached exports and `.failed` markers under the old raw
+  `src` key are orphaned** — they remain on disk but are never hit
+  (a `find -mtime` cleanup or `EXPORT_FILE_TTL` reclaims them)
+- `stac-os-exporter` file retention is now bounded by
+  `EXPORT_FILE_TTL` (seconds, unset = keep forever): a background
+  sweep deletes finished files and `.failed` markers older than the
+  TTL — previously retention was unbounded by design
+
 ## [0.11.0] - 2026-12-01
 
 ### Added
