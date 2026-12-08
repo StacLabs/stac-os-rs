@@ -7,6 +7,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-12-04
+
+### Fixed
+
+- `stac-os-exporter`: `.fgb` files are now served with the
+  `application/flatgeobuf` media type instead of `ServeDir`'s generic
+  `application/octet-stream` guess, so GIS clients can dispatch on
+  `Content-Type`
+- `stac-os-exporter`: GeoJSON positions carrying an m coordinate
+  (`[x, y, z, m]`) are truncated to XYZ in a 3D FlatGeobuf export —
+  the extra ordinate previously passed through into the geometry
+- `stac-os-exporter`: `.failed` markers are written via a tmp file +
+  rename (a partially written marker can't poison the failure cache),
+  and non-2xx `src` error bodies are capped at 4 KB so a proxy can't
+  turn an upstream failure into an unbounded read
+
+### Changed
+
+- `stac-os-exporter`: the FlatGeobuf `promote_to_multi` writer option
+  is now only set for `Multi*` geometry headers — it was always inert
+  for e.g. homogeneous `Point` sets since geozero only promotes
+  `LineString`/`Polygon` singles
+
 ## [0.12.0] - 2026-12-04
 
 ### Added
@@ -662,7 +685,8 @@ implementing the core spec plus the multi-tenant-catalogs extension.
 - ~150 Rust tests (incl. a port of upstream's `test_catalogs.py`) and a
   vendored sfeos API suite under `tests/upstream/` running over HTTP
 
-[Unreleased]: https://github.com/StacLabs/stac-os-rs/compare/v0.12.0...main
+[Unreleased]: https://github.com/StacLabs/stac-os-rs/compare/v0.12.1...main
+[0.12.1]: https://github.com/StacLabs/stac-os-rs/compare/v0.12.0...v0.12.1
 [0.12.0]: https://github.com/StacLabs/stac-os-rs/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/StacLabs/stac-os-rs/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/StacLabs/stac-os-rs/compare/v0.9.0...v0.10.0
