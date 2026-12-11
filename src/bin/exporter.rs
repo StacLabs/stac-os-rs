@@ -991,27 +991,60 @@ fn write_fgb(items: Vec<stac::Item>, out: impl std::io::Write) -> Result<(), Exp
 }
 
 /// `/exports/` response headers: filenames are content-addressed
-/// (`sha256(f|src)`), so a given name can never change bytes —
-/// `immutable` caching is safe. `ServeDir` guesses
-/// `application/octet-stream` for both extensions; set real media
-/// types so clients can dispatch on `Content-Type` (`flatgeobuf` is
-/// unregistered with IANA but the conventional spelling).
+/// (`sha256(f|src)`), so a given name can never change bytes — when
+/// `EXPORT_FILE_TTL` is unset, `immutable` caching is safe; when a
+/// TTL bounds retention the remaining lifetime is advertised as
+/// `max-age` instead. `ServeDir` guesses `application/octet-stream`
+/// for our extensions; set real media types so clients can dispatch
+/// on `Content-Type` (`flatgeobuf` is unregistered with IANA but
+/// the conventional spelling). The content hash is a validator no
+/// store could fake, so it doubles as the `ETag`.
 async fn export_file_headers(
+    State(state): State<Arc<ExporterState>>,
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    let content_type = match req.uri().path().rsplit('.').next() {
-        Some("parquet") => Some("application/vnd.apache.parquet"),
-        Some("fgb") => Some("application/flatgeobuf"),
+    let name = req
+        .uri()
+        .path()
+        .strip_prefix("/exports/")
+        .unwrap_or("")
+        .to_string();
+    let (stem, ext) = name.rsplit_once('.').unwrap_or((name.as_str(), ""));
+    let content_type = match ext {
+        "parquet" => Some("application/vnd.apache.parquet"),
+        "fgb" => Some("application/flatgeobuf"),
+        "ndjson" => Some("application/x-ndjson"),
         _ => None,
     };
     let mut resp = next.run(req).await;
     if resp.status().is_success() {
         let headers = resp.headers_mut();
-        headers.insert(
-            header::CACHE_CONTROL,
-            header::HeaderValue::from_static("public, immutable"),
-        );
+        let cache_control = match state.file_ttl {
+            // `max-age` from remaining TTL — the sweep deletes the
+            // file once it reaches zero.
+            Some(ttl) => {
+                let remaining = std::fs::metadata(state.files_dir.join(&name))
+                    .and_then(|m| m.modified())
+                    .ok()
+                    .and_then(|mtime| mtime.elapsed().ok())
+                    .map_or(0, |age| ttl.as_secs().saturating_sub(age.as_secs()));
+                format!("public, max-age={remaining}")
+            }
+            None => "public, immutable".to_string(),
+        };
+        if let Ok(v) = header::HeaderValue::from_str(&cache_control) {
+            headers.insert(header::CACHE_CONTROL, v);
+        }
+        if let Ok(v) = header::HeaderValue::from_str(&format!("\"{stem}\"")) {
+            headers.insert(header::ETAG, v);
+        }
+        let short: String = stem.chars().take(12).collect();
+        if let Ok(v) = header::HeaderValue::from_str(&format!(
+            "attachment; filename=\"stac-export-{short}.{ext}\""
+        )) {
+            headers.insert(header::CONTENT_DISPOSITION, v);
+        }
         if let Some(content_type) = content_type {
             headers.insert(
                 header::CONTENT_TYPE,
@@ -1113,7 +1146,10 @@ async fn main() {
     // `/export`'s 303/202 answers.
     let exports = Router::new()
         .nest_service("/exports", ServeDir::new(&files_dir))
-        .layer(axum::middleware::from_fn(export_file_headers));
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            export_file_headers,
+        ));
 
     let app = Router::new()
         .route("/export", get(export))
@@ -1215,21 +1251,42 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn header_state(dir: &std::path::Path, file_ttl: Option<u64>) -> Arc<ExporterState> {
+        Arc::new(ExporterState {
+            api_base_url: "http://127.0.0.1:1".to_string(),
+            export_dir: dir.to_path_buf(),
+            files_dir: dir.to_path_buf(),
+            max_items: None,
+            null_geometry_skip: false,
+            builds: tokio::sync::Semaphore::new(1),
+            failed_ttl: std::time::Duration::from_secs(300),
+            file_ttl: file_ttl.map(std::time::Duration::from_secs),
+            client: reqwest::Client::new(),
+        })
+    }
+
     #[tokio::test]
-    async fn exports_files_get_immutable_headers() {
+    async fn exports_files_get_serving_headers() {
         let dir = temp_dir("exports-headers");
         std::fs::write(dir.join("k.parquet"), b"PAR1").unwrap();
         std::fs::write(dir.join("k.fgb"), b"fgb").unwrap();
-        let app = Router::<()>::new()
-            .nest_service("/exports", ServeDir::new(&dir))
-            .layer(axum::middleware::from_fn(export_file_headers));
+        std::fs::write(dir.join("k.ndjson"), b"{}\n").unwrap();
+        let app = |file_ttl| {
+            Router::<()>::new()
+                .nest_service("/exports", ServeDir::new(&dir))
+                .layer(axum::middleware::from_fn_with_state(
+                    header_state(&dir, file_ttl),
+                    export_file_headers,
+                ))
+        };
 
         for (file, content_type) in [
             ("k.parquet", "application/vnd.apache.parquet"),
             ("k.fgb", "application/flatgeobuf"),
+            ("k.ndjson", "application/x-ndjson"),
         ] {
             let resp = tower::ServiceExt::oneshot(
-                app.clone(),
+                app(None).clone(),
                 axum::http::Request::get(format!("/exports/{file}"))
                     .body(axum::body::Body::empty())
                     .unwrap(),
@@ -1243,7 +1300,36 @@ mod tests {
                 "public, immutable",
                 "{file}"
             );
+            assert_eq!(resp.headers()[header::ETAG], "\"k\"", "{file}");
+            assert_eq!(
+                resp.headers()[header::CONTENT_DISPOSITION],
+                format!("attachment; filename=\"stac-export-{file}\""),
+                "{file}"
+            );
         }
+
+        // A file TTL advertises the remaining lifetime as max-age.
+        let resp = tower::ServiceExt::oneshot(
+            app(Some(3600)).clone(),
+            axum::http::Request::get("/exports/k.parquet")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let cache = resp.headers()[header::CACHE_CONTROL]
+            .to_str()
+            .unwrap()
+            .to_string();
+        assert!(
+            cache.starts_with("public, max-age=")
+                && cache
+                    .trim_start_matches("public, max-age=")
+                    .parse::<u64>()
+                    .is_ok_and(|v| v <= 3600 && v > 3500),
+            "{cache}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
