@@ -14,15 +14,23 @@
 //
 // Concurrent `/export` calls for the same `src` dedupe on a
 // `{key}.building` marker: the loser gets `202` + a `Location` back
-// here to poll (which 303s once the file exists). Deterministic
-// build failures (4xx — empty result, null-geometry, item cap) are
-// cached in a `{key}.failed` marker and replayed for
-// `EXPORT_FAILED_TTL` seconds instead of rebuilding on every poll.
-// Builds run synchronously — a huge export can outlive a client, but
-// the file still lands in `EXPORT_DIR` so the retry is a cache hit.
+// here to poll (which 303s once the file exists). The marker carries
+// JSON job state (`{state, items, estimatedItems, startedSecs}`)
+// refreshed as the build streams — `GET /export/status/{key}.{ext}`
+// turns that into a `ready`/`building`/`failed`/`unknown` status
+// report (a completed build leaves a `{key}.status` sidecar for the
+// final item/size counts). Before streaming, one
+// `f=geojson&limit=1` replay reads `numberMatched` — `Empty`/
+// `TooLarge` fail before the dump opens and the count seeds
+// `estimatedItems` progress. Deterministic build failures (4xx —
+// empty result, null-geometry, item cap) are cached in a
+// `{key}.failed` marker and replayed for `EXPORT_FAILED_TTL`
+// seconds instead of rebuilding on every poll. Builds run
+// synchronously — a huge export can outlive a client, but the file
+// still lands in `EXPORT_DIR` so the retry is a cache hit.
 
 use axum::{
-    extract::{Query, State},
+    extract::{Path, Query, State},
     http::{header, StatusCode},
     response::{IntoResponse, Redirect, Response},
     routing::get,
@@ -258,10 +266,11 @@ impl IntoResponse for ExportError {
     }
 }
 
-/// Delete finished exports and `.failed` markers older than the file
-/// TTL. `.building` markers and `.tmp` work files are untouched —
-/// they belong to in-flight builds (a build outliving the TTL is a
-/// misconfiguration, not a reason to break its marker).
+/// Delete finished exports, their `{stem}.status` sidecars, and
+/// `.failed` markers older than the file TTL. `.building` markers
+/// and `.tmp` work files are untouched — they belong to in-flight
+/// builds (a build outliving the TTL is a misconfiguration, not a
+/// reason to break its marker).
 fn sweep_expired(
     export_dir: &std::path::Path,
     files_dir: &std::path::Path,
@@ -277,6 +286,14 @@ fn sweep_expired(
     if let Ok(entries) = std::fs::read_dir(files_dir) {
         for entry in entries.flatten() {
             if expired(&entry.path()) {
+                // The `{stem}.status` sidecar ages out with its file.
+                if let Some(stem) = entry
+                    .file_name()
+                    .to_str()
+                    .and_then(|n| n.rsplit_once('.').map(|(s, _)| s.to_string()))
+                {
+                    let _ = std::fs::remove_file(export_dir.join(format!("{stem}.status")));
+                }
                 let _ = std::fs::remove_file(entry.path());
             }
         }
@@ -286,7 +303,7 @@ fn sweep_expired(
             if entry
                 .file_name()
                 .to_str()
-                .is_some_and(|n| n.ends_with(".failed"))
+                .is_some_and(|n| n.ends_with(".failed") || n.ends_with(".status"))
                 && expired(&entry.path())
             {
                 let _ = std::fs::remove_file(entry.path());
@@ -331,6 +348,101 @@ fn write_failed(path: &std::path::Path, error: &ExportError) {
     }
 }
 
+fn unix_secs() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Refresh the `{key}.building` marker with live job state
+/// (tmp+rename — the marker is also the singleflight lock, so it
+/// is never absent mid-build). `queued` never reaches disk: a
+/// marker exists only while a build permit is held, i.e. the job
+/// is really `building`.
+fn write_status(marker: &std::path::Path, items: u64, estimated: Option<u64>, started_secs: u64) {
+    let Ok(body) = serde_json::to_vec(&json!({
+        "state": "building",
+        "items": items,
+        "estimatedItems": estimated,
+        "startedSecs": started_secs,
+    })) else {
+        return;
+    };
+    let tmp = marker.with_extension("building.tmp");
+    if std::fs::write(&tmp, body).is_ok() {
+        let _ = std::fs::rename(&tmp, marker);
+    }
+}
+
+/// Terminal sidecar `{key}.status` — lets `/export/status` report
+/// the final item count + file size after the build marker is gone.
+fn write_ready(path: &std::path::Path, items: u64, size: u64) {
+    let Ok(body) = serde_json::to_vec(&json!({
+        "state": "ready",
+        "items": items,
+        "fileSizeBytes": size,
+        "finishedSecs": unix_secs(),
+    })) else {
+        return;
+    };
+    let tmp = path.with_extension("status.tmp");
+    if std::fs::write(&tmp, body).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+/// Preflight src: same canonical query but `f=geojson&limit=1` —
+/// reads `numberMatched` off the FeatureCollection without pulling
+/// the dump.
+fn preflight_src(src: &str) -> String {
+    let (path, query) = src.split_once('?').unwrap_or((src, ""));
+    let mut kept: Vec<&str> = Vec::new();
+    for pair in query.split('&').filter(|s| !s.is_empty()) {
+        let key = pair.split('=').next().unwrap_or("");
+        if key != "f" && key != "limit" {
+            kept.push(pair);
+        }
+    }
+    if kept.is_empty() {
+        format!("{path}?f=geojson&limit=1")
+    } else {
+        format!("{path}?{}&f=geojson&limit=1", kept.join("&"))
+    }
+}
+
+/// One cheap replay for `numberMatched`: `Empty`/`TooLarge` can
+/// fail before the ndjson stream opens, and the count seeds the
+/// `estimatedItems` progress denominator. `None` = the endpoint
+/// didn't report a match count (streaming policy decides as before).
+async fn preflight_count(state: &ExporterState, src: &str) -> Result<Option<u64>, ExportError> {
+    let url = format!(
+        "{}{}",
+        state.api_base_url.trim_end_matches('/'),
+        preflight_src(src)
+    );
+    let resp = state
+        .client
+        .get(&url)
+        .header(header::ACCEPT_ENCODING, "identity")
+        .send()
+        .await
+        .map_err(|e| ExportError::Upstream(e.to_string()))?;
+    if !resp.status().is_success() {
+        return Err(ExportError::Upstream(format!(
+            "{} from src preflight",
+            resp.status()
+        )));
+    }
+    let body = resp
+        .bytes()
+        .await
+        .map_err(|e| ExportError::Upstream(e.to_string()))?;
+    Ok(serde_json::from_slice::<serde_json::Value>(&body)
+        .ok()
+        .and_then(|v| v.get("numberMatched").and_then(|n| n.as_u64())))
+}
+
 async fn export(
     State(state): State<Arc<ExporterState>>,
     Query(query): Query<ExportQuery>,
@@ -369,6 +481,7 @@ async fn export(
     if let Some(cached) = read_failed(&failed, state.failed_ttl) {
         return Ok(cached);
     }
+    let status_uri = format!("/export/status/{key}.{ext}");
     let poll = format!(
         "/export?{}",
         url::form_urlencoded::Serializer::new(String::new())
@@ -382,17 +495,18 @@ async fn export(
                 (header::LOCATION, poll.as_str()),
                 (header::RETRY_AFTER, "5"),
             ],
-            Json(json!({ "status": status, "file": file_uri })),
+            Json(json!({ "status": status, "file": file_uri, "statusPath": status_uri })),
         )
             .into_response()
     };
     // Atomic claim: only one task builds a given key.
+    let started_secs = unix_secs();
     match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&marker)
     {
-        Ok(_) => {}
+        Ok(_) => write_status(&marker, 0, None, started_secs),
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
             return Ok(queued("building"));
         }
@@ -406,11 +520,13 @@ async fn export(
         }
     };
 
-    let result = build_export(&state, &src, &key, format).await;
+    let result = build_export(&state, &src, &key, format, &marker, started_secs).await;
     let _ = std::fs::remove_file(&marker);
     match result {
         Ok(items) => {
-            tracing::info!(key, items, "export built");
+            let size = std::fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
+            write_ready(&state.export_dir.join(format!("{key}.status")), items, size);
+            tracing::info!(key, items, bytes = size, "export built");
             Ok(Redirect::to(&file_uri).into_response())
         }
         Err(e) => {
@@ -425,13 +541,29 @@ async fn export(
 
 /// Replay `src` against the API, parse the ndjson stream into
 /// `stac::Item`s, and write `{key}.{ext}` (via a `.tmp` + rename so
-/// readers never see a partial file).
+/// readers never see a partial file). A `f=geojson&limit=1`
+/// preflight reads `numberMatched` first — `Empty`/`TooLarge` fail
+/// before the dump opens and the count drives progress updates
+/// written into the `.building` marker (~1/s).
 async fn build_export(
     state: &ExporterState,
     src: &str,
     key: &str,
     format: ExportFormat,
+    marker: &std::path::Path,
+    started_secs: u64,
 ) -> Result<u64, ExportError> {
+    let estimated = preflight_count(state, src).await?;
+    if estimated == Some(0) {
+        return Err(ExportError::Empty);
+    }
+    if let (Some(count), Some(max)) = (estimated, state.max_items) {
+        if count > max {
+            return Err(ExportError::TooLarge { max });
+        }
+    }
+    let mut last_status = std::time::Instant::now();
+
     let url = format!("{}{}", state.api_base_url.trim_end_matches('/'), src);
     let resp = state
         .client
@@ -472,6 +604,15 @@ async fn build_export(
         while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
             let line: Vec<u8> = buf.drain(..=pos).collect();
             push_line(&line, &mut items, state.max_items, &mut null_geometry)?;
+            if last_status.elapsed() >= std::time::Duration::from_secs(1) {
+                write_status(
+                    marker,
+                    items.len() as u64 + null_geometry as u64,
+                    estimated,
+                    started_secs,
+                );
+                last_status = std::time::Instant::now();
+            }
         }
     }
     if !buf.is_empty() {
@@ -1055,6 +1196,135 @@ async fn export_file_headers(
     resp
 }
 
+/// `GET /export/status/{key}.{ext}` — disk-truth job status, the
+/// same shapes sfeos-exporter's `ExportJobStatus` carries:
+/// `ready` (file exists; `{key}.status` sidecar supplies final
+/// counts), `building` (`{key}.building` JSON with live
+/// items/estimatedItems → `progressPct`), `failed` (fresh
+/// `{key}.failed` replayed as a `failed` state), else `404`
+/// `unknown`. `queued` never lands on disk by design — the marker
+/// only exists while a build permit is held.
+async fn export_status(
+    State(state): State<Arc<ExporterState>>,
+    Path(file): Path<String>,
+) -> Response {
+    let bad = || {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "detail": "status path must be {key}.{ext}" })),
+        )
+            .into_response()
+    };
+    let (key, _ext) = match file.rsplit_once('.') {
+        Some((k, e))
+            if !k.is_empty()
+                && !k.contains('/')
+                && !k.contains("..")
+                && matches!(e, "parquet" | "fgb" | "ndjson") =>
+        {
+            (k, e)
+        }
+        _ => return bad(),
+    };
+    let file_uri = format!("/exports/{file}");
+    let status_uri = format!("/export/status/{file}");
+
+    // File presence is authoritative for `ready`; the sidecar only
+    // enriches it with final counts.
+    let dst = state.files_dir.join(&file);
+    if dst.exists() {
+        let mut items: Option<u64> = None;
+        let mut finished: Option<u64> = None;
+        let sidecar = state.export_dir.join(format!("{key}.status"));
+        if let Ok(v) = serde_json::from_slice::<serde_json::Value>(
+            &std::fs::read(&sidecar).unwrap_or_default(),
+        ) {
+            items = v["items"].as_u64();
+            finished = v["finishedSecs"].as_u64();
+        }
+        let size = std::fs::metadata(&dst).ok().map(|m| m.len());
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "state": "ready",
+                "file": file_uri,
+                "statusPath": status_uri,
+                "progressPct": 100,
+                "items": items,
+                "fileSizeBytes": size,
+                "finishedSecs": finished,
+            })),
+        )
+            .into_response();
+    }
+    // A `.status` sidecar with no file is stale — self-clean.
+    let _ = std::fs::remove_file(state.export_dir.join(format!("{key}.status")));
+
+    let marker = state.export_dir.join(format!("{key}.building"));
+    if marker.exists() {
+        let v = serde_json::from_slice::<serde_json::Value>(
+            &std::fs::read(&marker).unwrap_or_default(),
+        )
+        .unwrap_or_else(|_| json!({}));
+        let items = v["items"].as_u64().unwrap_or(0);
+        let estimated = v["estimatedItems"].as_u64();
+        let progress = estimated
+            .filter(|e| *e > 0)
+            .map(|e| (items.saturating_mul(100) / e).min(100));
+        return (
+            StatusCode::OK,
+            Json(json!({
+                "state": "building",
+                "file": file_uri,
+                "statusPath": status_uri,
+                "items": items,
+                "estimatedItems": estimated,
+                "progressPct": progress,
+                "startedSecs": v["startedSecs"].as_u64(),
+                "retryAfterSecs": 5,
+            })),
+        )
+            .into_response();
+    }
+
+    // Fresh `.failed` marker → `failed` state (same freshness rule
+    // as /export's replay; expired markers are dropped).
+    let failed = state.export_dir.join(format!("{key}.failed"));
+    let fresh = std::fs::metadata(&failed)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.elapsed().ok())
+        .is_some_and(|age| age < state.failed_ttl);
+    if std::fs::metadata(&failed).is_ok() {
+        if !fresh {
+            let _ = std::fs::remove_file(&failed);
+        } else if let Ok(v) =
+            serde_json::from_slice::<serde_json::Value>(&std::fs::read(&failed).unwrap_or_default())
+        {
+            return (
+                StatusCode::OK,
+                Json(json!({
+                    "state": "failed",
+                    "file": file_uri,
+                    "statusPath": status_uri,
+                    "error": { "status": v["status"], "detail": v["detail"] },
+                })),
+            )
+                .into_response();
+        }
+    }
+
+    (
+        StatusCode::NOT_FOUND,
+        Json(json!({
+            "state": "unknown",
+            "file": file_uri,
+            "statusPath": status_uri,
+        })),
+    )
+        .into_response()
+}
+
 async fn healthz() -> StatusCode {
     StatusCode::OK
 }
@@ -1153,6 +1423,7 @@ async fn main() {
 
     let app = Router::new()
         .route("/export", get(export))
+        .route("/export/status/{file}", get(export_status))
         .route("/healthz", get(healthz))
         .merge(exports)
         .layer(tower_http::cors::CorsLayer::permissive())
@@ -1251,11 +1522,15 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    fn header_state(dir: &std::path::Path, file_ttl: Option<u64>) -> Arc<ExporterState> {
+    fn test_state(
+        export_dir: &std::path::Path,
+        files_dir: &std::path::Path,
+        file_ttl: Option<u64>,
+    ) -> Arc<ExporterState> {
         Arc::new(ExporterState {
             api_base_url: "http://127.0.0.1:1".to_string(),
-            export_dir: dir.to_path_buf(),
-            files_dir: dir.to_path_buf(),
+            export_dir: export_dir.to_path_buf(),
+            files_dir: files_dir.to_path_buf(),
             max_items: None,
             null_geometry_skip: false,
             builds: tokio::sync::Semaphore::new(1),
@@ -1263,6 +1538,17 @@ mod tests {
             file_ttl: file_ttl.map(std::time::Duration::from_secs),
             client: reqwest::Client::new(),
         })
+    }
+
+    fn header_state(dir: &std::path::Path, file_ttl: Option<u64>) -> Arc<ExporterState> {
+        test_state(dir, dir, file_ttl)
+    }
+
+    async fn body_json(resp: Response) -> serde_json::Value {
+        let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        serde_json::from_slice(&bytes).unwrap()
     }
 
     #[tokio::test]
@@ -1334,6 +1620,95 @@ mod tests {
     }
 
     #[test]
+    fn preflight_src_rewrites_format_and_limit() {
+        assert_eq!(
+            preflight_src("/search?f=ndjson&collections=a&limit=10"),
+            "/search?collections=a&f=geojson&limit=1"
+        );
+        assert_eq!(
+            preflight_src("/collections/a/items?f=ndjson"),
+            "/collections/a/items?f=geojson&limit=1"
+        );
+        assert_eq!(preflight_src("/search"), "/search?f=geojson&limit=1");
+        // token stays — it changes the dump start, not the match total.
+        assert_eq!(
+            preflight_src("/search?f=ndjson&token=t1"),
+            "/search?token=t1&f=geojson&limit=1"
+        );
+    }
+
+    #[tokio::test]
+    async fn export_status_reports_disk_truth() {
+        let dir = temp_dir("export-status");
+        let files_dir = dir.join("files");
+        std::fs::create_dir_all(&files_dir).unwrap();
+        let state = test_state(&dir, &files_dir, None);
+
+        // ready: file exists; `.status` sidecar enriches with counts.
+        std::fs::write(files_dir.join("a.parquet"), b"PAR1").unwrap();
+        std::fs::write(
+            dir.join("a.status"),
+            serde_json::to_vec(&json!({
+                "state": "ready", "items": 7, "fileSizeBytes": 4, "finishedSecs": 1
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let resp = export_status(State(state.clone()), Path("a.parquet".to_string())).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        assert_eq!(body["state"], "ready");
+        assert_eq!(body["items"], 7);
+        assert_eq!(body["fileSizeBytes"], 4);
+        assert_eq!(body["progressPct"], 100);
+
+        // building: `.building` JSON supplies progress.
+        std::fs::write(
+            dir.join("b.building"),
+            json!({ "state": "building", "items": 5, "estimatedItems": 10, "startedSecs": 2 })
+                .to_string(),
+        )
+        .unwrap();
+        let resp = export_status(State(state.clone()), Path("b.fgb".to_string())).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        assert_eq!(body["state"], "building");
+        assert_eq!(body["progressPct"], 50);
+        assert_eq!(body["retryAfterSecs"], 5);
+
+        // failed: fresh `.failed` marker → failed state + error.
+        write_failed_marker(&dir, "c", 422, "export produced no items");
+        let resp = export_status(State(state.clone()), Path("c.parquet".to_string())).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = body_json(resp).await;
+        assert_eq!(body["state"], "failed");
+        assert_eq!(body["error"]["status"], 422);
+
+        // nothing on disk → 404 unknown.
+        let resp = export_status(State(state.clone()), Path("d.parquet".to_string())).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(body_json(resp).await["state"], "unknown");
+
+        // bad shape → 400.
+        let resp = export_status(State(state), Path("../x.parquet".to_string())).await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn export_status_drops_orphan_sidecar() {
+        let dir = temp_dir("export-status-orphan");
+        let files_dir = dir.join("files");
+        std::fs::create_dir_all(&files_dir).unwrap();
+        let state = test_state(&dir, &files_dir, None);
+        std::fs::write(dir.join("o.status"), b"{\"state\":\"ready\",\"items\":1}").unwrap();
+        let resp = export_status(State(state), Path("o.parquet".to_string())).await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert!(!dir.join("o.status").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn canonical_src_dedupes_equivalent_queries() {
         // Param order and comma-list order don't change the replay.
         assert_eq!(
@@ -1401,17 +1776,21 @@ mod tests {
         std::fs::create_dir_all(&files_dir).unwrap();
         std::fs::write(files_dir.join("old.parquet"), b"x").unwrap();
         std::fs::write(dir.join("old.failed"), b"{}").unwrap();
+        std::fs::write(dir.join("old.status"), b"{}").unwrap();
         std::fs::write(dir.join("live.building"), b"").unwrap();
 
         // Everything is younger than a 300 s TTL — nothing removed.
         sweep_expired(&dir, &files_dir, std::time::Duration::from_secs(300));
         assert!(files_dir.join("old.parquet").exists());
         assert!(dir.join("old.failed").exists());
+        assert!(dir.join("old.status").exists());
 
-        // ~zero TTL — file and .failed swept; in-flight .building untouched.
+        // ~zero TTL — file, .failed, and .status swept; in-flight
+        // .building untouched.
         sweep_expired(&dir, &files_dir, std::time::Duration::from_nanos(1));
         assert!(!files_dir.join("old.parquet").exists());
         assert!(!dir.join("old.failed").exists());
+        assert!(!dir.join("old.status").exists());
         assert!(dir.join("live.building").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
