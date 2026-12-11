@@ -523,6 +523,7 @@ async fn export(
     };
     // Atomic claim: only one task builds a given key.
     let started_secs = unix_secs();
+    let claimed_at = std::time::Instant::now();
     match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -534,6 +535,7 @@ async fn export(
         }
         Err(e) => return Err(ExportError::Build(format!("export marker: {e}"))),
     }
+    let _active = ActiveJob::acquire();
     let _permit = match state.builds.try_acquire() {
         Ok(permit) => permit,
         Err(_) => {
@@ -544,20 +546,57 @@ async fn export(
 
     let result = build_export(&state, &src, &key, format, &marker, started_secs).await;
     let _ = std::fs::remove_file(&marker);
+    let duration = claimed_at.elapsed().as_secs_f64();
     match result {
         Ok(items) => {
             let size = std::fs::metadata(&dst).map(|m| m.len()).unwrap_or(0);
             write_ready(&state.export_dir.join(format!("{key}.status")), items, size);
-            tracing::info!(key, items, bytes = size, "export built");
+            metrics::counter!("export_jobs_total", "format" => format.canonical(), "state" => "ready")
+                .increment(1);
+            metrics::histogram!("export_duration_seconds", "format" => format.canonical(), "state" => "ready")
+                .record(duration);
+            metrics::counter!("export_items_total", "format" => format.canonical())
+                .increment(items);
+            metrics::histogram!("export_file_size_bytes", "format" => format.canonical())
+                .record(size as f64);
+            tracing::info!(
+                key,
+                format = format.canonical(),
+                items,
+                bytes = size,
+                "export built"
+            );
             Ok(Redirect::to(&file_uri).into_response())
         }
         Err(e) => {
+            metrics::counter!("export_jobs_total", "format" => format.canonical(), "state" => "failed")
+                .increment(1);
+            metrics::histogram!("export_duration_seconds", "format" => format.canonical(), "state" => "failed")
+                .record(duration);
             let _ = std::fs::remove_file(state.export_dir.join(format!("{key}.{ext}.tmp")));
             if e.deterministic() && !state.failed_ttl.is_zero() {
                 write_failed(&failed, &e);
             }
             Err(e)
         }
+    }
+}
+
+/// `export_active_jobs{state="building"}` accounting — incremented
+/// on claim, decremented on drop so every early return out of
+/// `export()` stays balanced.
+struct ActiveJob;
+
+impl ActiveJob {
+    fn acquire() -> Self {
+        metrics::gauge!("export_active_jobs", "state" => "building").increment(1.0);
+        Self
+    }
+}
+
+impl Drop for ActiveJob {
+    fn drop(&mut self) {
+        metrics::gauge!("export_active_jobs", "state" => "building").decrement(1.0);
     }
 }
 
@@ -1477,7 +1516,15 @@ async fn healthz() -> StatusCode {
 
 #[tokio::main]
 async fn main() {
-    tracing_subscriber::fmt::init();
+    // `EXPORTER_LOG_FORMAT=json` for structured logs (matches
+    // sfeos-exporter's LOG_FORMAT switch).
+    match std::env::var("EXPORTER_LOG_FORMAT")
+        .map(|v| v.to_lowercase())
+        .as_deref()
+    {
+        Ok("json") => tracing_subscriber::fmt().json().init(),
+        _ => tracing_subscriber::fmt::init(),
+    }
 
     let export_dir =
         PathBuf::from(std::env::var("EXPORT_DIR").unwrap_or_else(|_| "./exports".to_string()));
@@ -1572,11 +1619,30 @@ async fn main() {
             export_file_headers,
         ));
 
+    // Same metric names as sfeos-exporter so one dashboard covers
+    // both StacLabs exporters.
+    let metrics_handle = metrics_exporter_prometheus::PrometheusBuilder::new()
+        .install_recorder()
+        .expect("prometheus recorder");
+
     let app = Router::new()
         .route("/export", get(export))
         .route("/export/status/{file}", get(export_status))
         .route("/healthz", get(healthz))
+        .route(
+            "/metrics",
+            get(move || {
+                let handle = metrics_handle.clone();
+                async move { handle.render() }
+            }),
+        )
         .merge(exports)
+        // Propagate echoes the request-id SetRequestId wrote into
+        // the request extensions — so Set must sit outside it.
+        .layer(tower_http::request_id::PropagateRequestIdLayer::x_request_id())
+        .layer(tower_http::request_id::SetRequestIdLayer::x_request_id(
+            tower_http::request_id::MakeRequestUuid,
+        ))
         .layer(tower_http::cors::CorsLayer::permissive())
         .with_state(state);
 

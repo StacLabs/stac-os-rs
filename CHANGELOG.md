@@ -7,6 +7,37 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `stac-os-exporter`: `GET /export/status/{key}.{ext}` reports job
+  state (`ready` / `building` with `progressPct` / `failed` /
+  `unknown`) from the on-disk markers — the `.building` marker now
+  carries live `{state, items, estimatedItems, startedSecs}` JSON and
+  a `{key}.status` sidecar persists the final counts; the `202` poll
+  body gains `statusPath`
+- `stac-os-exporter`: a `f=geojson&limit=1` count preflight reads
+  `numberMatched` before the dump opens — empty and oversized result
+  sets now fail before streaming, and the count seeds
+  `estimatedItems` progress
+- `stac-os-exporter`: `?f=ndjson` materialized exports — verbatim
+  passthrough of the API's ndjson stream to a durable cached file
+  under `/exports/` (no `stac::Item` parse; same cap/empty policy)
+- `stac-os-exporter`: `EXPORT_NULL_GEOMETRY=empty` (fgb only) writes
+  null-geometry items as empty geometries with the spatial index
+  disabled — GDAL's `SPATIAL_INDEX=NO` convention — instead of
+  failing or dropping them; parquet still fails `422`
+- `stac-os-exporter`: `GET /metrics` exposes Prometheus metrics with
+  the same names as `sfeos-exporter` (`export_jobs_total`,
+  `export_duration_seconds`, `export_items_total`,
+  `export_file_size_bytes`, `export_active_jobs`), `X-Request-ID` is
+  propagated/generated on every response, and `EXPORTER_LOG_FORMAT=json`
+  switches logs to structured JSON
+- `stac-os-exporter`: `/exports/` files now carry
+  `ETag: "<key>"` (the content hash as validator) and a
+  `stac-export-<key12>.<ext>` `Content-Disposition` filename; when
+  `EXPORT_FILE_TTL` is set, `Cache-Control` advertises the remaining
+  lifetime as `max-age` instead of `immutable`
+
 ## [0.12.1] - 2026-12-04
 
 ### Fixed
