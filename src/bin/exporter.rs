@@ -60,13 +60,14 @@ struct ExporterState {
     /// items. `None` = unbounded (the API's `STAC_MAX_EXPORT_ITEMS`
     /// may already bound the `src` stream).
     max_items: Option<u64>,
-    /// `EXPORT_NULL_GEOMETRY=skip` — drop items with `geometry: null`
-    /// (legal STAC, but the export writers can't encode them —
-    /// `stac::geoparquet` hard-parses the member as a
-    /// `geojson::Geometry`, and FGB features are written geometry-
-    /// first). Default `error`: a null-geometry item fails the build
-    /// loudly rather than silently shrinking the export.
-    null_geometry_skip: bool,
+    /// `EXPORT_NULL_GEOMETRY` — `error` (default): a null-geometry
+    /// item fails the build loudly rather than silently shrinking
+    /// the export; `skip`: drop them with a warn; `empty` (fgb
+    /// only): write them as empty-geometry features with the spatial
+    /// index disabled — GDAL's `SPATIAL_INDEX=NO` convention —
+    /// while parquet still errors since `stac::geoparquet`
+    /// hard-parses `geometry` as a `geojson::Geometry`.
+    null_geometry: NullGeometryMode,
     /// `EXPORT_MAX_BUILDS` (default 4) — concurrent build cap;
     /// callers over the limit get the same 202+`Location` poll as an
     /// in-flight export.
@@ -91,11 +92,29 @@ struct ExportQuery {
     f: Option<String>,
 }
 
+/// `EXPORT_NULL_GEOMETRY` policy for legal-STAC `geometry: null`
+/// items.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum NullGeometryMode {
+    /// Default — fail the build with a 422.
+    Error,
+    /// Drop null-geometry items with a warn.
+    Skip,
+    /// fgb only — encode them as empty geometries and disable the
+    /// spatial index (GDAL's `SPATIAL_INDEX=NO` degrade). Parquet
+    /// treats this as `Error`: stac-geoparquet can't encode a
+    /// missing geometry.
+    Empty,
+}
+
 /// A materialized output format this sidecar can build.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum ExportFormat {
     Parquet,
     FlatGeobuf,
+    /// Verbatim ndjson passthrough — durable file form of the API's
+    /// own stream, no re-encoding.
+    NdJson,
 }
 
 impl ExportFormat {
@@ -105,6 +124,7 @@ impl ExportFormat {
         match name {
             None | Some("parquet") | Some("geoparquet") => Some(Self::Parquet),
             Some("fgb") | Some("flatgeobuf") => Some(Self::FlatGeobuf),
+            Some("ndjson") | Some("jsonl") => Some(Self::NdJson),
             Some(_) => None,
         }
     }
@@ -115,6 +135,7 @@ impl ExportFormat {
         match self {
             Self::Parquet => "parquet",
             Self::FlatGeobuf => "fgb",
+            Self::NdJson => "ndjson",
         }
     }
 
@@ -123,6 +144,7 @@ impl ExportFormat {
         match self {
             Self::Parquet => "parquet",
             Self::FlatGeobuf => "fgb",
+            Self::NdJson => "ndjson",
         }
     }
 }
@@ -564,46 +586,71 @@ async fn build_export(
     }
     let mut last_status = std::time::Instant::now();
 
-    let url = format!("{}{}", state.api_base_url.trim_end_matches('/'), src);
-    let resp = state
-        .client
-        .get(&url)
-        // `identity` only — a compressed `?f=ndjson` reply needs
-        // decoder features reqwest isn't built with, and a same-
-        // network hop doesn't want the compress/decompress round
-        // trip anyway.
-        .header(header::ACCEPT_ENCODING, "identity")
-        .send()
-        .await
-        .map_err(|e| ExportError::Upstream(e.to_string()))?;
-    let status = resp.status();
-    if !status.is_success() {
-        // Bound the error snippet — a proxy in front of the API could
-        // answer with an unbounded HTML error page.
-        let mut body = Vec::new();
-        let mut resp = resp;
-        while body.len() < 4096 {
-            match resp.chunk().await {
-                Ok(Some(chunk)) => body.extend_from_slice(&chunk),
-                _ => break,
+    let resp = fetch_stream(state, src).await?;
+    let mut stream = resp.bytes_stream();
+    let mut buf: Vec<u8> = Vec::new();
+    let ext = format.extension();
+    let tmp = state.export_dir.join(format!("{key}.{ext}.tmp"));
+    let dst = state.files_dir.join(format!("{key}.{ext}"));
+
+    // Verbatim passthrough — the API's ndjson stream lands on disk
+    // line-for-line; no `stac::Item` parse, so only the item cap and
+    // empty-set policy apply.
+    if format == ExportFormat::NdJson {
+        let mut file = tokio::io::BufWriter::new(
+            tokio::fs::File::create(&tmp)
+                .await
+                .map_err(|e| ExportError::Build(format!("create tmp: {e}")))?,
+        );
+        let mut count = 0u64;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| ExportError::Upstream(e.to_string()))?;
+            buf.extend_from_slice(&chunk);
+            while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = buf.drain(..=pos).collect();
+                push_ndjson_line(&mut file, &line, &mut count, state.max_items).await?;
+                if last_status.elapsed() >= std::time::Duration::from_secs(1) {
+                    write_status(marker, count, estimated, started_secs);
+                    last_status = std::time::Instant::now();
+                }
             }
         }
-        let body = String::from_utf8_lossy(&body);
-        return Err(ExportError::Upstream(format!("{status} from src: {body}")));
+        push_ndjson_line(&mut file, &buf, &mut count, state.max_items).await?;
+        tokio::io::AsyncWriteExt::flush(&mut file)
+            .await
+            .map_err(|e| ExportError::Build(format!("flush tmp: {e}")))?;
+        file.get_mut()
+            .sync_all()
+            .await
+            .map_err(|e| ExportError::Build(format!("sync tmp: {e}")))?;
+        if count == 0 {
+            return Err(ExportError::Empty);
+        }
+        std::fs::rename(&tmp, &dst).map_err(|e| ExportError::Build(format!("rename: {e}")))?;
+        return Ok(count);
     }
 
     // Stream the ndjson body line by line — memory is O(items), which
     // stac-geoparquet needs anyway for whole-file schema inference.
-    let mut buf: Vec<u8> = Vec::new();
     let mut items: Vec<stac::Item> = Vec::new();
     let mut null_geometry = 0usize;
-    let mut stream = resp.bytes_stream();
+    // `empty` keeps null-geometry items in the row set — only fgb
+    // can encode them (as empty geometries); parquet resolves to
+    // `error` below.
+    let keep_nulls =
+        state.null_geometry == NullGeometryMode::Empty && format == ExportFormat::FlatGeobuf;
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|e| ExportError::Upstream(e.to_string()))?;
         buf.extend_from_slice(&chunk);
         while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
             let line: Vec<u8> = buf.drain(..=pos).collect();
-            push_line(&line, &mut items, state.max_items, &mut null_geometry)?;
+            push_line(
+                &line,
+                &mut items,
+                state.max_items,
+                &mut null_geometry,
+                keep_nulls,
+            )?;
             if last_status.elapsed() >= std::time::Duration::from_secs(1) {
                 write_status(
                     marker,
@@ -616,23 +663,30 @@ async fn build_export(
         }
     }
     if !buf.is_empty() {
-        push_line(&buf, &mut items, state.max_items, &mut null_geometry)?;
+        push_line(
+            &buf,
+            &mut items,
+            state.max_items,
+            &mut null_geometry,
+            keep_nulls,
+        )?;
     }
     if null_geometry > 0 {
-        if !state.null_geometry_skip {
-            return Err(ExportError::NullGeometry {
-                count: null_geometry,
-            });
+        match state.null_geometry {
+            NullGeometryMode::Skip => {
+                tracing::warn!(null_geometry, "export: dropped null-geometry items");
+            }
+            _ => {
+                return Err(ExportError::NullGeometry {
+                    count: null_geometry,
+                })
+            }
         }
-        tracing::warn!(null_geometry, "export: dropped null-geometry items");
     }
     if items.is_empty() {
         return Err(ExportError::Empty);
     }
 
-    let ext = format.extension();
-    let tmp = state.export_dir.join(format!("{key}.{ext}.tmp"));
-    let dst = state.files_dir.join(format!("{key}.{ext}"));
     let n = items.len() as u64;
     // Arrow/parquet and flatbuffer encoding is CPU-bound — keep it
     // off the async executor.
@@ -643,6 +697,8 @@ async fn build_export(
             ExportFormat::Parquet => stac::geoparquet::into_writer(&mut file, items)
                 .map_err(|e| ExportError::Build(format!("geoparquet write: {e}")))?,
             ExportFormat::FlatGeobuf => write_fgb(items, &mut file)?,
+            // ndjson streams verbatim to tmp and returns early.
+            ExportFormat::NdJson => unreachable!("ndjson writes during the stream"),
         }
         file.sync_all()
             .map_err(|e| ExportError::Build(format!("sync tmp: {e}")))?;
@@ -655,11 +711,69 @@ async fn build_export(
     Ok(n)
 }
 
+/// GET `src` off the API — `identity` encoding only, since a
+/// compressed `?f=ndjson` reply needs decoder features reqwest
+/// isn't built with and a same-network hop doesn't want the
+/// compress/decompress round trip anyway. A non-2xx answer gets
+/// its body bounded to 4 KB — a proxy in front of the API could
+/// reply with an unbounded HTML error page.
+async fn fetch_stream(state: &ExporterState, src: &str) -> Result<reqwest::Response, ExportError> {
+    let url = format!("{}{}", state.api_base_url.trim_end_matches('/'), src);
+    let resp = state
+        .client
+        .get(&url)
+        .header(header::ACCEPT_ENCODING, "identity")
+        .send()
+        .await
+        .map_err(|e| ExportError::Upstream(e.to_string()))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let mut body = Vec::new();
+        let mut resp = resp;
+        while body.len() < 4096 {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => body.extend_from_slice(&chunk),
+                _ => break,
+            }
+        }
+        let body = String::from_utf8_lossy(&body);
+        return Err(ExportError::Upstream(format!("{status} from src: {body}")));
+    }
+    Ok(resp)
+}
+
+/// Write one stream line verbatim to the materialized ndjson file —
+/// blank lines skipped, item cap enforced, `count` = lines written.
+async fn push_ndjson_line(
+    file: &mut (impl tokio::io::AsyncWrite + Unpin),
+    line: &[u8],
+    count: &mut u64,
+    max_items: Option<u64>,
+) -> Result<(), ExportError> {
+    if line.iter().all(|b| b.is_ascii_whitespace()) {
+        return Ok(());
+    }
+    if let Some(max) = max_items {
+        if *count >= max {
+            return Err(ExportError::TooLarge { max });
+        }
+    }
+    tokio::io::AsyncWriteExt::write_all(file, line)
+        .await
+        .map_err(|e| ExportError::Build(format!("write tmp: {e}")))?;
+    tokio::io::AsyncWriteExt::write_all(file, b"\n")
+        .await
+        .map_err(|e| ExportError::Build(format!("write tmp: {e}")))?;
+    *count += 1;
+    Ok(())
+}
+
 fn push_line(
     line: &[u8],
     items: &mut Vec<stac::Item>,
     max_items: Option<u64>,
     null_geometry: &mut usize,
+    keep_nulls: bool,
 ) -> Result<(), ExportError> {
     if line.iter().all(|b| b.is_ascii_whitespace()) {
         return Ok(());
@@ -674,9 +788,15 @@ fn push_line(
     // `stac::geoparquet` hard-parses `geometry` as a
     // `geojson::Geometry` — a legal-STAC `geometry: null` can't
     // encode. Counted out of `items` here; `build_export` decides
-    // (error vs. warn+skip) once the stream is done.
+    // (error vs. warn+skip) once the stream is done. `keep_nulls`
+    // (EXPORT_NULL_GEOMETRY=empty, fgb only) instead keeps the
+    // item for empty-geometry encoding.
     if item.geometry.is_none() {
-        *null_geometry += 1;
+        if keep_nulls {
+            items.push(item);
+        } else {
+            *null_geometry += 1;
+        }
         return Ok(());
     }
     items.push(item);
@@ -712,12 +832,15 @@ fn into_rows(items: Vec<stac::Item>) -> Result<Vec<FgbRow>, ExportError> {
     items
         .into_iter()
         .map(|item| {
-            let geometry = item
-                .geometry
-                .as_ref()
-                .ok_or_else(|| ExportError::Build(format!("item '{}' has no geometry", item.id)))?;
-            let geometry_json = serde_json::to_string(geometry)
-                .map_err(|e| ExportError::Build(format!("item '{}' geometry: {e}", item.id)))?;
+            let geometry_json = match item.geometry.as_ref() {
+                Some(geometry) => serde_json::to_string(geometry)
+                    .map_err(|e| ExportError::Build(format!("item '{}' geometry: {e}", item.id)))?,
+                // EXPORT_NULL_GEOMETRY=empty (fgb): an empty
+                // GeometryCollection yields zero parts — the writer
+                // emits an empty geometry, GDAL's null-geometry
+                // convention.
+                None => "{\"type\":\"GeometryCollection\",\"geometries\":[]}".to_string(),
+            };
             let properties = match serde_json::to_value(&item.properties) {
                 Ok(serde_json::Value::Object(map)) => map,
                 _ => serde_json::Map::new(),
@@ -891,6 +1014,10 @@ struct GeometryLayout {
     /// True when a mixed 2D/3D input must be normalized by padding
     /// missing z coordinates to zero.
     pad_z: bool,
+    /// Any row with `geometry: null` (EXPORT_NULL_GEOMETRY=empty)
+    /// — indexed features can't carry a real bbox, so the whole
+    /// file writes without a spatial index (GDAL `SPATIAL_INDEX=NO`).
+    null_geometry: bool,
 }
 
 #[derive(Default)]
@@ -996,17 +1123,24 @@ fn infer_geometry_layout(items: &[stac::Item]) -> Result<GeometryLayout, ExportE
     use flatgeobuf::GeometryType;
     let mut types = std::collections::BTreeSet::new();
     let mut dimensions = DimensionScan::default();
+    let mut null_geometry = false;
     for item in items {
-        let geometry = item
-            .geometry
-            .as_ref()
-            .ok_or_else(|| ExportError::Build(format!("item '{}' has no geometry", item.id)))?;
+        let Some(geometry) = item.geometry.as_ref() else {
+            // EXPORT_NULL_GEOMETRY=empty — the row writes as an
+            // empty geometry; it just can't be indexed.
+            null_geometry = true;
+            continue;
+        };
         types.insert(promoted_geometry_type(fgb_geometry_type(&geometry.value)));
         scan_geometry_dimensions(&geometry.value, &mut dimensions);
     }
-    let geometry_type = if types.len() == 1 {
+    let geometry_type = if types.len() == 1 && !null_geometry {
         types.into_iter().next().unwrap_or(GeometryType::Unknown)
     } else {
+        // Heterogeneous rows — or empty-geometry rows under
+        // EXPORT_NULL_GEOMETRY=empty (a GeometryCollection feature
+        // can't sit under a precise header type) → `Unknown`,
+        // per-feature geometry types.
         GeometryType::Unknown
     };
     // geozero's `promote_to_multi` only promotes LineString/Polygon
@@ -1021,6 +1155,7 @@ fn infer_geometry_layout(items: &[stac::Item]) -> Result<GeometryLayout, ExportE
         promote_to_multi,
         has_z: dimensions.vertical,
         pad_z: dimensions.vertical && dimensions.planar,
+        null_geometry,
     })
 }
 
@@ -1044,12 +1179,23 @@ fn write_fgb(items: Vec<stac::Item>, out: impl std::io::Write) -> Result<(), Exp
             }
         }
     }
+    if layout.null_geometry {
+        tracing::warn!(
+            "export: null geometries written as empty geometries; spatial index disabled"
+        );
+    }
     let rows = into_rows(items)?;
     let columns = infer_columns(&rows);
     let mut fgb = FgbWriter::create_with_options(
         "items",
         layout.geometry_type,
         FgbWriterOptions {
+            // Empty geometries can't carry a real bbox — writing an
+            // index would put a zeroed R-tree node in the file
+            // (a bbox query containing (0,0) false-positives it).
+            // GDAL's own null-geometry fgb exports write
+            // `SPATIAL_INDEX=NO` for the same reason.
+            write_index: !layout.null_geometry,
             detect_type: false,
             promote_to_multi: layout.promote_to_multi,
             has_z: layout.has_z,
@@ -1373,9 +1519,14 @@ async fn main() {
         max_items: std::env::var("EXPORT_MAX_ITEMS")
             .ok()
             .and_then(|v| v.parse().ok()),
-        null_geometry_skip: std::env::var("EXPORT_NULL_GEOMETRY")
-            .map(|v| v.to_lowercase() == "skip")
-            .unwrap_or(false),
+        null_geometry: match std::env::var("EXPORT_NULL_GEOMETRY")
+            .map(|v| v.to_lowercase())
+            .as_deref()
+        {
+            Ok("skip") => NullGeometryMode::Skip,
+            Ok("empty") => NullGeometryMode::Empty,
+            _ => NullGeometryMode::Error,
+        },
         builds: tokio::sync::Semaphore::new(max_builds),
         failed_ttl: std::time::Duration::from_secs(failed_ttl_secs),
         file_ttl: file_ttl_secs.map(std::time::Duration::from_secs),
@@ -1499,7 +1650,7 @@ mod tests {
             export_dir: dir.clone(),
             files_dir,
             max_items: None,
-            null_geometry_skip: false,
+            null_geometry: NullGeometryMode::Error,
             builds: tokio::sync::Semaphore::new(1),
             failed_ttl: std::time::Duration::from_secs(300),
             file_ttl: None,
@@ -1532,7 +1683,7 @@ mod tests {
             export_dir: export_dir.to_path_buf(),
             files_dir: files_dir.to_path_buf(),
             max_items: None,
-            null_geometry_skip: false,
+            null_geometry: NullGeometryMode::Error,
             builds: tokio::sync::Semaphore::new(1),
             failed_ttl: std::time::Duration::from_secs(300),
             file_ttl: file_ttl.map(std::time::Duration::from_secs),
@@ -1810,17 +1961,18 @@ mod tests {
     fn push_line_skips_blank_and_enforces_cap() {
         let mut items: Vec<stac::Item> = Vec::new();
         let mut null_geometry = 0;
-        push_line(b"   \n", &mut items, Some(1), &mut null_geometry).unwrap();
+        push_line(b"   \n", &mut items, Some(1), &mut null_geometry, false).unwrap();
         assert!(items.is_empty());
         push_line(
             br#"{"type":"Feature","id":"a","stac_version":"1.1.0","geometry":{"type":"Point","coordinates":[0,0]},"properties":{"datetime":"2020-01-01T00:00:00Z"},"links":[],"assets":{},"collection":"c","stac_extensions":[]}"#,
             &mut items,
             Some(1),
             &mut null_geometry,
+            false,
         )
         .unwrap();
         assert_eq!(items.len(), 1);
-        assert!(push_line(b"{}", &mut items, Some(1), &mut null_geometry).is_err());
+        assert!(push_line(b"{}", &mut items, Some(1), &mut null_geometry, false).is_err());
     }
 
     #[test]
@@ -1832,10 +1984,75 @@ mod tests {
             &mut items,
             None,
             &mut null_geometry,
+            false,
         )
         .unwrap();
         assert!(items.is_empty());
         assert_eq!(null_geometry, 1);
+    }
+
+    #[test]
+    fn fgb_null_geometry_layout_and_empty_feature() {
+        use flatgeobuf::{FallibleStreamingIterator, FgbReader, GeometryType};
+        use geozero::FeatureProperties;
+        let null_item = test_item_with_geometry(
+            "n",
+            serde_json::Value::Null,
+            json!({"datetime": "2024-01-01T00:00:00Z"}),
+        );
+        let point = test_item("p", json!({"datetime": "2024-01-01T00:00:00Z"}));
+
+        // Mixed: per-feature types (Unknown header — an empty
+        // GeometryCollection can't sit under a precise type),
+        // index flag off.
+        let layout = infer_geometry_layout(&[point.clone(), null_item.clone()]).unwrap();
+        assert!(layout.null_geometry);
+        assert_eq!(layout.geometry_type, GeometryType::Unknown);
+
+        // All-null: Unknown header type, still writable.
+        let layout = infer_geometry_layout(&[null_item]).unwrap();
+        assert!(layout.null_geometry);
+        assert_eq!(layout.geometry_type, GeometryType::Unknown);
+
+        let mut buf = Vec::new();
+        write_fgb(
+            vec![
+                point,
+                test_item_with_geometry(
+                    "n",
+                    serde_json::Value::Null,
+                    json!({"datetime": "2024-01-01T00:00:00Z"}),
+                ),
+            ],
+            &mut buf,
+        )
+        .unwrap();
+        let mut cursor = std::io::Cursor::new(&buf);
+        let mut reader = FgbReader::open(&mut cursor).unwrap().select_all().unwrap();
+        assert_eq!(reader.header().index_node_size(), 0);
+        assert_eq!(reader.header().features_count(), 2);
+        let mut ids = Vec::new();
+        while let Some(f) = reader.next().unwrap() {
+            ids.push(f.property::<String>("id").unwrap());
+        }
+        assert!(ids.contains(&"n".to_string()));
+    }
+
+    #[test]
+    fn push_line_keep_nulls_stages_empty_geometry() {
+        let mut items: Vec<stac::Item> = Vec::new();
+        let mut null_geometry = 0;
+        push_line(
+            br#"{"type":"Feature","id":"a","stac_version":"1.1.0","geometry":null,"properties":{"datetime":"2020-01-01T00:00:00Z"},"links":[],"assets":{},"collection":"c","stac_extensions":[]}"#,
+            &mut items,
+            None,
+            &mut null_geometry,
+            true,
+        )
+        .unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(null_geometry, 0);
+        assert!(items[0].geometry.is_none());
     }
 
     fn test_item_with_geometry(
@@ -1991,6 +2208,7 @@ mod tests {
                 promote_to_multi: false,
                 has_z: false,
                 pad_z: false,
+                null_geometry: false,
             }
         );
 
@@ -2011,6 +2229,7 @@ mod tests {
                 promote_to_multi: true,
                 has_z: false,
                 pad_z: false,
+                null_geometry: false,
             }
         );
     }
@@ -2033,6 +2252,7 @@ mod tests {
                 promote_to_multi: false,
                 has_z: false,
                 pad_z: false,
+                null_geometry: false,
             }
         );
 
@@ -2066,6 +2286,7 @@ mod tests {
                 promote_to_multi: false,
                 has_z: true,
                 pad_z: false,
+                null_geometry: false,
             }
         );
 
@@ -2142,6 +2363,7 @@ mod tests {
                 promote_to_multi: false,
                 has_z: true,
                 pad_z: true,
+                null_geometry: false,
             }
         );
 
@@ -2176,6 +2398,14 @@ mod tests {
         assert_eq!(
             ExportFormat::from_name(Some("fgb")),
             Some(ExportFormat::FlatGeobuf)
+        );
+        assert_eq!(
+            ExportFormat::from_name(Some("ndjson")),
+            Some(ExportFormat::NdJson)
+        );
+        assert_eq!(
+            ExportFormat::from_name(Some("jsonl")),
+            Some(ExportFormat::NdJson)
         );
         assert_eq!(ExportFormat::from_name(Some("xml")), None);
         assert_eq!(ExportFormat::Parquet.extension(), "parquet");
